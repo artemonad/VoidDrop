@@ -47,34 +47,28 @@ test.describe('Frontend Smoke Tests', () => {
 
 test.describe('Download Page', () => {
     test('invalid file ID → shows error state', async ({ page }) => {
-        await page.goto('/f/not-a-valid-uuid#aabbccdd', { waitUntil: 'networkidle' });
-        await page.waitForTimeout(5000);
-        const body = await page.textContent('body');
-        expect(body).toBeTruthy();
+        await page.goto('/f/not.valid-id#' + 'ab'.repeat(32), { waitUntil: 'networkidle' });
+        await expect(page.getByRole('heading', { name: 'Error', exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Save File', exact: true })).toHaveCount(0);
     });
 
     test('missing hash → page loads without crash', async ({ page }) => {
         // Navigate to download page without a hash (no decryption key)
         await page.goto('/f/550e8400-e29b-41d4-a716-446655440000', { waitUntil: 'networkidle' });
-        await page.waitForTimeout(5000);
-        // Page should render SvelteKit app (not just bootstrap script)
-        const body = await page.textContent('body');
-        // Should have rendered some UI content (not just raw JS)
-        expect(body!.length).toBeGreaterThan(20);
+        await expect(page.getByRole('heading', { name: 'Error', exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Save File', exact: true })).toHaveCount(0);
     });
 
     test('corrupted key (non-hex) → page handles gracefully', async ({ page }) => {
         await page.goto('/f/550e8400-e29b-41d4-a716-446655440000#zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz', { waitUntil: 'networkidle' });
-        await page.waitForTimeout(5000);
-        const body = await page.textContent('body');
-        expect(body!.length).toBeGreaterThan(20);
+        await expect(page.getByRole('heading', { name: 'Error', exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Save File', exact: true })).toHaveCount(0);
     });
 
     test('short key (< 64 chars) → page handles gracefully', async ({ page }) => {
         await page.goto('/f/550e8400-e29b-41d4-a716-446655440000#abcdef', { waitUntil: 'networkidle' });
-        await page.waitForTimeout(5000);
-        const body = await page.textContent('body');
-        expect(body!.length).toBeGreaterThan(20);
+        await expect(page.getByRole('heading', { name: 'Error', exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Save File', exact: true })).toHaveCount(0);
     });
 });
 
@@ -83,9 +77,7 @@ test.describe('File Selection UI', () => {
         await page.goto('/');
         const dropZone = page.locator('.dropzone').first();
         await expect(dropZone).toBeVisible({ timeout: 10_000 });
-        // Verify it has the expected role
-        const role = await dropZone.getAttribute('role');
-        expect(role).toBe('button');
+        await expect(dropZone).toHaveRole('button');
     });
 
     test('add files via hidden input triggers file list', async ({ page }) => {
@@ -134,16 +126,10 @@ test.describe('File Selection UI', () => {
             { name: 'delete_me.txt', mimeType: 'text/plain', buffer: Buffer.from('delete') },
         ]);
 
-        await page.waitForTimeout(1000);
-
-        // Find and click the remove button for delete_me.txt
-        const removeBtn = page.locator('button[title*="Remove"], .remove-btn, .btn-remove, [class*="remove"]').first();
-        if (await removeBtn.isVisible()) {
-            await removeBtn.click();
-            await page.waitForTimeout(500);
-            const body = await page.textContent('body');
-            expect(body).toBeTruthy();
-        }
+        const removed = page.locator('.file-item').filter({ hasText: 'delete_me.txt' });
+        await removed.locator('button[title="Remove file"]').click();
+        await expect(removed).toHaveCount(0);
+        await expect(page.getByText('keep.txt', { exact: true })).toBeVisible();
     });
 
     test('clear all button removes all files', async ({ page }) => {
@@ -155,15 +141,10 @@ test.describe('File Selection UI', () => {
             { name: 'b.txt', mimeType: 'text/plain', buffer: Buffer.from('B') },
         ]);
 
-        await page.waitForTimeout(1000);
-
-        const clearBtn = page.locator('.btn-clear-all').first();
-        if (await clearBtn.isVisible()) {
-            await clearBtn.click();
-            await page.waitForTimeout(500);
-            // Files should be gone, dropzone should reappear
-            await expect(page.locator('.dropzone').first()).toBeVisible();
-        }
+        await expect(page.locator('.file-item')).toHaveCount(2);
+        await page.locator('.btn-clear-all').click();
+        await expect(page.locator('.file-item')).toHaveCount(0);
+        await expect(page.getByText('Drag and drop files here')).toBeVisible();
     });
 
     test('file explorer view toggle (list ↔ tree)', async ({ page }) => {
@@ -174,14 +155,11 @@ test.describe('File Selection UI', () => {
             { name: 'test.txt', mimeType: 'text/plain', buffer: Buffer.from('data') },
         ]);
 
-        await page.waitForTimeout(1000);
-
-        // Look for view toggle buttons
-        const treeBtn = page.locator('button[title*="tree"], button[title*="Tree"], [class*="view-toggle"]');
-        if (await treeBtn.first().isVisible()) {
-            await treeBtn.first().click();
-            await page.waitForTimeout(500);
-        }
+        await page.getByRole('button', { name: 'Tree', exact: true }).click();
+        await expect(page.locator('.tree-node')).toContainText('test.txt');
+        await page.getByRole('button', { name: 'List', exact: true }).click();
+        await expect(page.locator('.tree-node')).toHaveCount(0);
+        await expect(page.locator('.file-item')).toContainText('test.txt');
     });
 
     test('search/filter works in file list', async ({ page }) => {
@@ -194,15 +172,10 @@ test.describe('File Selection UI', () => {
             { name: 'gamma.doc', mimeType: 'application/msword', buffer: Buffer.from('C') },
         ]);
 
-        await page.waitForTimeout(1000);
-
-        const searchInput = page.locator('input[placeholder*="Search"], input[placeholder*="search"], input[type="search"]');
-        if (await searchInput.isVisible()) {
-            await searchInput.fill('alpha');
-            await page.waitForTimeout(500);
-            const body = await page.textContent('body');
-            expect(body).toContain('alpha.txt');
-        }
+        await expect(page.locator('.file-item')).toHaveCount(3);
+        await page.getByPlaceholder('Search files...').fill('alpha');
+        await expect(page.locator('.file-item')).toHaveCount(1);
+        await expect(page.locator('.file-item')).toContainText('alpha.txt');
     });
 });
 
@@ -293,3 +266,71 @@ test.describe('UI Accessibility and Selection Rules', () => {
     });
 });
 
+test.describe('Localised interface', () => {
+    test.use({ locale: 'ru-RU', contextOptions: { reducedMotion: 'reduce' } });
+
+    test('detects Russian, submits on Enter and remembers the manual language', async ({ page }) => {
+        await page.goto('/');
+        await expect(page.locator('html')).toHaveAttribute('lang', 'ru');
+        const input = page.getByRole('textbox', { name: 'Получить файлы' });
+        await input.fill('not-a-link');
+        await input.press('Enter');
+        await expect(page.getByRole('status')).toHaveText('Неверная ссылка VoidDrop');
+        await page.getByRole('button', { name: 'Переключить на английский' }).click();
+        await expect(page.getByRole('textbox', { name: 'Receive Files' })).toHaveValue('not-a-link');
+        await page.reload();
+        await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+        await expect(page.getByRole('heading', { name: 'Share files. Privately.' })).toBeVisible();
+    });
+
+    test('keeps the mobile share action visible and preserves selection when switching languages', async ({ page }) => {
+        await page.setViewportSize({ width: 375, height: 812 });
+        await page.goto('/');
+        await expect(page.getByRole('button', { name: 'Добавить файлы' })).toBeInViewport();
+        await page.locator('input[type=file]').first().setInputFiles(
+            ['Презентация.pdf', 'Фото с поездки.jpg'].map(name => ({ name, mimeType: 'application/octet-stream', buffer: Buffer.alloc(15480) }))
+        );
+        const share = page.getByRole('button', { name: 'Создать ссылку' });
+        await expect(share).toBeEnabled();
+        await expect(page.getByText(/2 файла ·/)).toBeVisible();
+        for (const width of [320, 375, 430, 600]) {
+            await page.setViewportSize({ width, height: 640 });
+            await expect(share).toBeInViewport({ ratio: .99 });
+            await expect(page.getByRole('heading', { level: 1 })).toBeHidden();
+            const remove = await page.locator('.btn-remove').first().boundingBox();
+            expect(remove!.width).toBeGreaterThanOrEqual(44);
+            expect(remove!.height).toBeGreaterThanOrEqual(44);
+            await expect.poll(() => page.evaluate(() => [...document.querySelectorAll('button')].every(button => {
+                const box = button.getBoundingClientRect();
+                return box.left >= 0 && box.right <= innerWidth && button.scrollWidth <= button.clientWidth + 1;
+            }))).toBe(true);
+        }
+        await page.getByRole('button', { name: 'Переключить на английский' }).click();
+        await expect(page.getByRole('button', { name: 'Create Share Link' })).toBeInViewport();
+        await expect(page.locator('.file-item')).toHaveCount(2);
+    });
+});
+
+// Visual regression artifacts for the home screen and selection.
+test.describe('Responsive layouts', () => {
+    test.use({ contextOptions: { reducedMotion: 'reduce' } });
+    for (const [width, height] of [[1440, 900], [375, 812], [320, 650], [920, 740]]) {
+        test('fitting the selection panel at ' + width, async ({ page }, testInfo) => {
+            await page.setViewportSize({ width, height });
+            await page.goto('/');
+            await expect(page.getByRole('button', { name: 'Add Files' })).toBeVisible();
+            if (width !== 1440) await page.getByRole('button', { name: 'Switch to Russian' }).click();
+            const capture = async (name: string) => {
+                await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+                await testInfo.attach(name, { body: await page.screenshot({ fullPage: true }), contentType: 'image/png' });
+            };
+            await capture('home');
+            if (width !== 1440) await page.locator('.btn-theme-toggle').click();
+            await page.locator('input[type=file]').first().setInputFiles(
+                ['Презентация.pdf', 'Фото с поездки.jpg'].map(name => ({ name, mimeType: 'application/octet-stream', buffer: Buffer.alloc(15480) }))
+            );
+            await expect(page.locator('.share')).toBeEnabled();
+            await capture('selection');
+        });
+    }
+});

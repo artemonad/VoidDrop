@@ -18,6 +18,7 @@
         "minWidth": 900,
         "minHeight": 650,
         "resizable": true,
+        "dragDropEnabled": false,
         "fullscreen": false,
         "center": true,
         "decorations": true

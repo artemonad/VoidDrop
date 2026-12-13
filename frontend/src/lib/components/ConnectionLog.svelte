@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { i18n } from "$lib/i18n.svelte";
     /**
      * ConnectionLog — Displays transfer logs and progress bar.
      */
@@ -70,13 +71,13 @@
         >
             <div class="header-left">
                 <span class="status-dot pulsing"></span>
-                <h4>Connection Trace</h4>
+                <h4>{i18n.t('trace')}</h4>
             </div>
             <div class="header-right">
                 {#if s.peerRole}
-                    <span class="role-badge">{s.peerRole}</span>
+                    <span class="role-badge">{i18n.t(s.peerRole)}</span>
                 {:else}
-                    <span class="role-badge warning">Negotiating</span>
+                    <span class="role-badge warning">{i18n.t('negotiating')}</span>
                 {/if}
                 <span class="chevron-icon {isCollapsed ? 'collapsed' : ''}">
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
@@ -308,5 +309,9 @@
     :global(.token-warn) {
         color: #f59e0b;
         font-weight: 500;
+    }
+    @media (max-width: 430px) {
+        .logs-panel { padding: 1rem; }
+        .role-badge { display: none; }
     }
 </style>

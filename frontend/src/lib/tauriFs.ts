@@ -9,63 +9,57 @@ import { isJunkFile } from './junkFilter';
 
 // ─── Tauri File shim classes for lazy loading ──────────────────────────
 
-export class TauriFileSlice {
-    path: string;
-    start: number;
-    end: number;
-
-    constructor(path: string, start: number, end: number) {
-        this.path = path;
-        this.start = start;
-        this.end = end;
-    }
-
-    async arrayBuffer(): Promise<ArrayBuffer> {
-        const { open } = await import('@tauri-apps/plugin-fs');
-        const handle = await open(this.path, { read: true });
-        try {
-            // Seek to start position
-            // SeekMode.Start is 0
-            await handle.seek(this.start, 0);
-
-            const length = this.end - this.start;
-            const buffer = new Uint8Array(length);
-            let bytesRead = 0;
-            while (bytesRead < length) {
-                const chunkBuf = new Uint8Array(length - bytesRead);
-                const n = await handle.read(chunkBuf);
-                if (n === null || n === 0) {
-                    break;
-                }
-                buffer.set(chunkBuf.subarray(0, n), bytesRead);
-                bytesRead += n;
-            }
-            const finalBuffer = bytesRead === length ? buffer : buffer.subarray(0, bytesRead);
-            return finalBuffer.buffer.slice(finalBuffer.byteOffset, finalBuffer.byteOffset + finalBuffer.byteLength) as ArrayBuffer;
-        } finally {
-            await handle.close();
-        }
-    }
-}
-
 export class TauriFile {
-    name: string;
-    size: number;
-    type: string = '';
-    path: string;
-    webkitRelativePath: string;
+    readonly type = '';
+    private source?: {
+        resource: import('@tauri-apps/api/core').Resource;
+        signal: AbortSignal;
+        release: () => void;
+    };
 
-    constructor(name: string, size: number, path: string, webkitRelativePath: string = '') {
-        this.name = name;
-        this.size = size;
-        this.path = path;
-        this.webkitRelativePath = webkitRelativePath;
-    }
+    constructor(
+        readonly name: string,
+        readonly size: number,
+        readonly path: string,
+        readonly webkitRelativePath: string,
+        private readonly modifiedMs: number | null,
+    ) {}
 
-    slice(start?: number, end?: number): TauriFileSlice {
-        const s = start === undefined ? 0 : start < 0 ? Math.max(0, this.size + start) : Math.min(start, this.size);
-        const e = end === undefined ? this.size : end < 0 ? Math.max(0, this.size + end) : Math.min(end, this.size);
-        return new TauriFileSlice(this.path, s, e);
+    async readRange(offset: number, end: number, signal: AbortSignal): Promise<ArrayBuffer> {
+        const { invoke, Resource } = await import('@tauri-apps/api/core');
+        signal.throwIfAborted();
+        let source = this.source;
+        if (!source || source.signal !== signal) {
+            const rid = await invoke<number>('open_source', {
+                path: this.path, size: this.size, modifiedMs: this.modifiedMs,
+            });
+            const resource = new Resource(rid);
+            let closed = false;
+            const release = () => {
+                if (closed) return;
+                closed = true;
+                signal.removeEventListener('abort', release);
+                if (this.source?.resource === resource) this.source = undefined;
+                void resource.close().catch(console.warn);
+            };
+            if (signal.aborted) {
+                release();
+                signal.throwIfAborted();
+            }
+            this.source = source = { resource, signal, release };
+            signal.addEventListener('abort', release, { once: true });
+        }
+        try {
+            const data = await invoke<ArrayBuffer>('read_source', {
+                rid: source.resource.rid, offset, length: end - offset,
+            });
+            signal.throwIfAborted();
+            if (end === this.size) source.release();
+            return data;
+        } catch (error) {
+            source.release();
+            throw error;
+        }
     }
 }
 
@@ -73,46 +67,48 @@ export class TauriFile {
 
 export async function readDirRecursive(
     dirPath: string,
-    relativePath: string = ''
+    consume: (path: string) => void,
+    onSkip: () => void = () => {},
 ): Promise<FileWithMeta[]> {
     const { readDir, stat } = await import('@tauri-apps/plugin-fs');
-    const { join } = await import('@tauri-apps/api/path');
+    const { join, basename } = await import('@tauri-apps/api/path');
 
-    const entries = await readDir(dirPath);
     const results: FileWithMeta[] = [];
 
-    for (const entry of entries) {
-        if (isJunkFile(entry.name)) {
-            continue;
-        }
-        const fullPath = await join(dirPath, entry.name);
-        const relPath = relativePath ? `${relativePath}/${entry.name}` : entry.name;
-
-        if (entry.isDirectory) {
-            const subResults = await readDirRecursive(fullPath, relPath);
-            results.push(...subResults);
-        } else if (entry.isFile) {
-            const fileInfo = await stat(fullPath);
-            const file = new TauriFile(entry.name, fileInfo.size, fullPath, relPath);
-            results.push({
-                file: file as unknown as File,
-                path: relPath
-            });
+    async function visit(directory: string, prefix: string) {
+        for (const entry of await readDir(directory)) {
+            if (entry.isSymlink || isJunkFile(entry.name)) { onSkip(); continue; }
+            const relativePath = prefix + entry.name;
+            if (entry.isDirectory) {
+                await visit(await join(directory, entry.name), `${relativePath}/`);
+            } else if (entry.isFile) {
+                consume(relativePath);
+                const fullPath = await join(directory, entry.name);
+                const fileInfo = await stat(fullPath);
+                const file = new TauriFile(entry.name, fileInfo.size, fullPath, relativePath, fileInfo.mtime?.getTime() ?? null);
+                results.push({ file: file as unknown as File, path: relativePath });
+            }
         }
     }
 
+    const root = await basename(dirPath);
+    await visit(dirPath, root ? root + '/' : '');
     return results;
 }
 
-export async function getTauriFilesFromPaths(paths: string[]): Promise<FileWithMeta[]> {
+export async function getTauriFilesFromPaths(
+    paths: string[],
+    consume: (path: string) => void = () => {},
+): Promise<FileWithMeta[]> {
     const { stat } = await import('@tauri-apps/plugin-fs');
     const { basename } = await import('@tauri-apps/api/path');
 
     const results: FileWithMeta[] = [];
     for (const path of paths) {
         const name = await basename(path);
+        consume(name);
         const fileInfo = await stat(path);
-        const file = new TauriFile(name, fileInfo.size, path, name);
+        const file = new TauriFile(name, fileInfo.size, path, name, fileInfo.mtime?.getTime() ?? null);
         results.push({
             file: file as unknown as File,
             path: name
@@ -123,73 +119,141 @@ export async function getTauriFilesFromPaths(paths: string[]): Promise<FileWithM
 
 // ─── Tauri directory handle shim for P2P / Cloud downloads ─────────────
 
-class TauriWritableFileStream {
+export class TauriWritableFileStream {
     filePath: string;
     isInitialized: boolean = false;
-    keepExistingData: boolean = false;
     seekOffset: number = 0;
-    handle: any = null;
+    private readonly transferId = crypto.randomUUID().replaceAll("-", "");
 
-    constructor(filePath: string, options?: { keepExistingData?: boolean; seekOffset?: number }) {
+    private bufferQueue: Uint8Array[] = [];
+    private bufferSize: number = 0;
+    private readonly BUFFER_THRESHOLD = 16 * 1024 * 1024; // 16MB buffer threshold for async off-thread writes
+    private flushChain: Promise<void> = Promise.resolve();
+    private flushFailure: unknown = null;
+    private closePromise: Promise<void> | null = null;
+    private abortPromise: Promise<void> | null = null;
+    private closed = false;
+    private aborted = false;
+
+    constructor(filePath: string, options?: { keepExistingData?: boolean; seekOffset?: number }, private readonly exclusive = false) {
         this.filePath = filePath;
-        this.keepExistingData = !!options?.keepExistingData;
         this.seekOffset = options?.seekOffset ?? 0;
-        
-        if (this.keepExistingData || this.seekOffset > 0) {
-            this.isInitialized = true;
-        }
     }
 
     async write(chunk: Uint8Array): Promise<void> {
-        const { open, mkdir } = await import('@tauri-apps/plugin-fs');
-        
-        if (!this.handle) {
-            const lastSlash = this.filePath.lastIndexOf('/');
-            const lastBackslash = this.filePath.lastIndexOf('\\');
-            const lastIndex = Math.max(lastSlash, lastBackslash);
-            if (lastIndex !== -1) {
-                const parentDir = this.filePath.substring(0, lastIndex);
-                await mkdir(parentDir, { recursive: true }).catch(() => {});
-            }
+        if (this.closed || this.aborted) {
+            throw new Error("Cannot write to a closed file stream");
+        }
+        if (this.flushFailure) {
+            throw this.flushFailure;
+        }
+        this.bufferQueue.push(chunk);
+        this.bufferSize += chunk.length;
 
-            this.handle = await open(this.filePath, {
-                create: true,
-                write: true,
-                truncate: !this.isInitialized
-            });
+        if (this.bufferSize >= this.BUFFER_THRESHOLD) {
+            await this.queueFlush();
+        }
+    }
 
-            this.isInitialized = true;
+    private queueFlush(): Promise<void> {
+        const task = this.flushChain.then(async () => {
+            if (this.flushFailure) throw this.flushFailure;
+            await this.flushBuffer();
+        });
+        this.flushChain = task.catch((err) => {
+            this.flushFailure ??= err;
+        });
+        return task;
+    }
 
-            if (this.seekOffset > 0) {
-                await this.handle.seek(this.seekOffset, 0); // SeekMode.Start is 0
+    flush(): Promise<void> {
+        return this.queueFlush();
+    }
+
+    private async flushBuffer(): Promise<void> {
+        if (this.bufferSize === 0) return;
+
+        // Detach the current batch before awaiting IPC. Chunks appended by another
+        // caller while the write is in flight remain queued for the next flush.
+        const queued = this.bufferQueue;
+        const queuedSize = this.bufferSize;
+        this.bufferQueue = [];
+        this.bufferSize = 0;
+
+        // Avoid allocation and copying if only 1 chunk in queue
+        let merged: Uint8Array;
+        if (queued.length === 1) {
+            merged = queued[0];
+        } else {
+            merged = new Uint8Array(queuedSize);
+            let offset = 0;
+            for (const buf of queued) {
+                merged.set(buf, offset);
+                offset += buf.length;
             }
         }
 
-        await this.handle.write(chunk);
+        const { invoke } = await import('@tauri-apps/api/core');
+        await invoke('tauri_write_chunk', merged, {
+            headers: {
+                'Content-Type': 'application/octet-stream',
+                'x-file-path': encodeURIComponent(this.filePath),
+                'x-write-offset': this.seekOffset.toString(),
+                'x-start': this.isInitialized ? 'false' : 'true',
+                'x-transfer-id': this.transferId,
+            }
+        });
+
+        this.isInitialized = true;
+        this.seekOffset += queuedSize;
     }
 
     async close(): Promise<void> {
-        const { open, mkdir } = await import('@tauri-apps/plugin-fs');
-        
-        if (this.handle) {
-            await this.handle.close();
-            this.handle = null;
-        } else {
-            const lastSlash = this.filePath.lastIndexOf('/');
-            const lastBackslash = this.filePath.lastIndexOf('\\');
-            const lastIndex = Math.max(lastSlash, lastBackslash);
-            if (lastIndex !== -1) {
-                const parentDir = this.filePath.substring(0, lastIndex);
-                await mkdir(parentDir, { recursive: true }).catch(() => {});
-            }
-            const h = await open(this.filePath, {
-                create: true,
-                write: true,
-                truncate: !this.isInitialized
-            });
-            await h.close();
-            this.isInitialized = true;
+        if (this.aborted) throw new Error("Cannot close an aborted file stream");
+        if (!this.closePromise) {
+            this.closed = true;
+            this.closePromise = (async () => {
+                try {
+                    await this.queueFlush();
+                    if (this.aborted) throw new Error("Cannot close an aborted file stream");
+                    const { invoke } = await import('@tauri-apps/api/core');
+                    if (this.aborted) throw new Error("Cannot close an aborted file stream");
+                    await invoke('tauri_finalize_file', {
+                        path: this.filePath,
+                        transferId: this.transferId,
+                        length: this.seekOffset,
+                        started: this.isInitialized,
+                        exclusive: this.exclusive,
+                    });
+                } catch (error) {
+                    await this.removeStage().catch(() => {});
+                    throw error;
+                }
+            })();
         }
+        return this.closePromise;
+    }
+
+    async abort(): Promise<void> {
+        if (!this.abortPromise) {
+            this.aborted = true;
+            this.closed = true;
+            this.bufferQueue = [];
+            this.bufferSize = 0;
+            this.abortPromise = (async () => {
+                // Wait for an IPC write that may already be in flight, then remove only
+                // our sidecar. The user's pre-existing destination is never touched.
+                await this.flushChain;
+                if (this.closePromise) await this.closePromise.catch(() => {});
+                await this.removeStage();
+            })();
+        }
+        return this.abortPromise;
+    }
+
+    private async removeStage(): Promise<void> {
+        const { invoke } = await import('@tauri-apps/api/core');
+        await invoke('tauri_abort_file', { path: this.filePath, transferId: this.transferId });
     }
 }
 
@@ -200,7 +264,7 @@ class TauriFileHandle {
     }
 
     async createWritable(options?: { keepExistingData?: boolean; seekOffset?: number }): Promise<TauriWritableFileStream> {
-        return new TauriWritableFileStream(this.filePath, options);
+        return new TauriWritableFileStream(this.filePath, options, !options?.keepExistingData);
     }
 }
 
@@ -210,14 +274,40 @@ export function sanitizeRelativePath(path: string): string {
     // Split by both forward slashes and backslashes
     const parts = path.split(/[/\\]/);
     const safeParts: string[] = [];
+    const encoder = new TextEncoder();
     
     for (const part of parts) {
         // Strip out colons to neutralize Windows drive letters (e.g. C:) and URI schemes
-        const trimmed = part.trim().replace(/:/g, '');
+        let trimmed = part.normalize('NFC').trim().replace(/:/g, '');
         // Skip empty, '.', or '..' components to prevent traversing up or invalid directory creation
         if (!trimmed || trimmed === '.' || trimmed === '..') {
             continue;
         }
+        // Replace Windows-invalid/control characters and strip terminal dots/spaces,
+        // which Windows silently aliases to another filename.
+        trimmed = trimmed.replace(/[<>"|?*\u0000-\u001F]/g, '_').replace(/[. ]+$/g, '');
+        if (!trimmed) continue;
+
+        // Check for Windows reserved names con, prn, aux, nul, com1-9, lpt1-9
+        const reserved = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/i;
+        if (reserved.test(trimmed)) {
+            trimmed = `_${trimmed}`;
+        }
+
+        if (encoder.encode(trimmed).length > 255) {
+            const dot = trimmed.lastIndexOf('.');
+            const extension = dot > 0 && encoder.encode(trimmed.slice(dot)).length <= 32 ? trimmed.slice(dot) : '';
+            const stem = extension ? trimmed.slice(0, dot) : trimmed;
+            let size = encoder.encode(extension).length;
+            let shortened = '';
+            for (const character of stem) {
+                size += encoder.encode(character).length;
+                if (size > 255) break;
+                shortened += character;
+            }
+            trimmed = shortened.replace(/[. ]+$/g, '') + extension;
+        }
+
         safeParts.push(trimmed);
     }
     
@@ -269,7 +359,10 @@ export class TauriDirHandle {
 /**
  * Save a single file using native Save As dialog (Tauri) or browser download (web).
  */
-export async function saveFile(fileName: string, data: Uint8Array | Blob): Promise<void> {
+export async function saveFile(
+    fileName: string, data: Uint8Array | Blob, signal?: AbortSignal, onCommit?: () => void,
+): Promise<void> {
+    signal?.throwIfAborted();
     let safeName = fileName;
     const lastSlash = Math.max(fileName.lastIndexOf('/'), fileName.lastIndexOf('\\'));
     if (lastSlash !== -1) {
@@ -280,33 +373,24 @@ export async function saveFile(fileName: string, data: Uint8Array | Blob): Promi
         safeName = 'downloaded_file';
     }
     if (isTauri()) {
-        return saveFileTauri(safeName, data);
+        return saveFileTauri(safeName, data, signal, onCommit);
     }
+    onCommit?.();
     return saveFileBrowser(safeName, data);
 }
 
-/**
- * Save multiple files to a user-selected directory (Tauri only).
- * In browser mode, triggers individual downloads.
- */
-export async function saveBundle(
-    files: Array<{ name: string; data: Uint8Array | Blob }>
-): Promise<void> {
-    if (isTauri()) {
-        return saveBundleTauri(files);
-    }
-    // Browser fallback: download each file individually
-    for (const file of files) {
-        const safeName = sanitizeRelativePath(file.name) || 'downloaded_file';
-        await saveFileBrowser(safeName, file.data);
+export class SaveCancelledError extends Error {
+    constructor(message = 'Save cancelled by user') {
+        super(message);
+        this.name = 'SaveCancelledError';
     }
 }
 
-// ─── Tauri native implementation ─────────────────────────────────────
-
-async function saveFileTauri(fileName: string, data: Uint8Array | Blob): Promise<void> {
+async function saveFileTauri(
+    fileName: string, data: Uint8Array | Blob, signal?: AbortSignal, onCommit?: () => void,
+): Promise<void> {
     const { save } = await import('@tauri-apps/plugin-dialog');
-    const { writeFile } = await import('@tauri-apps/plugin-fs');
+    signal?.throwIfAborted();
 
     const path = await save({
         defaultPath: fileName,
@@ -316,75 +400,48 @@ async function saveFileTauri(fileName: string, data: Uint8Array | Blob): Promise
         }],
     });
 
-    if (!path) return; // User cancelled
+    signal?.throwIfAborted();
+    if (!path) throw new SaveCancelledError();
 
-    const bytes = data instanceof Blob
-        ? new Uint8Array(await data.arrayBuffer())
-        : data;
-
-    await writeFile(path, bytes);
-}
-
-async function saveBundleTauri(
-    files: Array<{ name: string; data: Uint8Array | Blob }>
-): Promise<void> {
-    const { open } = await import('@tauri-apps/plugin-dialog');
-    const { writeFile, mkdir } = await import('@tauri-apps/plugin-fs');
-    const { join } = await import('@tauri-apps/api/path');
-
-    // Ask user to pick a destination folder
-    const dir = await open({
-        directory: true,
-        title: 'Choose download folder',
-    });
-
-    if (!dir) return; // User cancelled
-
-    for (const file of files) {
-        const sanitizedName = sanitizeRelativePath(file.name) || 'downloaded_file';
-        const filePath = await join(dir as string, sanitizedName);
-
-        // Create subdirectories if the file name contains path separators (supports / and \ for Windows)
-        const lastSlash = filePath.lastIndexOf('/');
-        const lastBackslash = filePath.lastIndexOf('\\');
-        const lastIndex = Math.max(lastSlash, lastBackslash);
-        if (lastIndex > (dir as string).length) {
-            const subDir = filePath.substring(0, lastIndex);
-            await mkdir(subDir, { recursive: true }).catch(() => {});
+    const stream = new TauriWritableFileStream(path);
+    try {
+        if (data instanceof Blob) {
+            const chunkSize = 16 * 1024 * 1024; // 16MB
+            let offset = 0;
+            while (offset < data.size) {
+                const slice = data.slice(offset, offset + chunkSize);
+                const chunk = new Uint8Array(await slice.arrayBuffer());
+                signal?.throwIfAborted();
+                await stream.write(chunk);
+                offset += chunkSize;
+            }
+        } else {
+            await stream.write(data);
         }
-
-        const bytes = file.data instanceof Blob
-            ? new Uint8Array(await file.data.arrayBuffer())
-            : file.data;
-
-        await writeFile(filePath, bytes);
+        signal?.throwIfAborted();
+        onCommit?.();
+        await stream.close();
+    } catch (error) {
+        await stream.abort().catch(() => {});
+        throw error;
     }
 }
 
-// ─── Browser fallback implementation ────────────────────────────────
-
 function saveFileBrowser(fileName: string, data: Uint8Array | Blob): Promise<void> {
-    return new Promise((resolve) => {
-        const blob = data instanceof Blob ? data : new Blob([data as BlobPart]);
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        
-        // Extract basename to prevent iOS Safari from zipping the file if path contains slashes
-        let baseName = fileName;
-        const lastSlash = Math.max(fileName.lastIndexOf('/'), fileName.lastIndexOf('\\'));
-        if (lastSlash !== -1) {
-            baseName = fileName.substring(lastSlash + 1);
-        }
-        a.download = baseName;
-        
-        a.style.display = 'none';
-        document.body.appendChild(a);
+    const blob = data instanceof Blob ? data : new Blob([data as BlobPart]);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    try {
         a.click();
+    } finally {
         setTimeout(() => {
             URL.revokeObjectURL(url);
             document.body.removeChild(a);
-            resolve();
         }, 100);
-    });
+    }
+    return Promise.resolve();
 }

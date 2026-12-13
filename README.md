@@ -1,8 +1,8 @@
 <h1 align="center">VoidDrop</h1>
 
 <p align="center">
-  <strong>End-to-end encrypted, zero-knowledge file sharing.</strong><br>
-  Your files. Your keys. Absolute privacy.
+  <strong>End-to-end encrypted file sharing.</strong><br>
+  Share files and folders directly between devices.
 </p>
 
 <p align="center">
@@ -19,57 +19,38 @@
 
 ## What is VoidDrop?
 
-VoidDrop is a file-sharing platform built on a single principle: **the server should know nothing about your data**. Files are encrypted entirely on the client side before they ever leave your browser. The encryption key exists only in the URL fragment (`#secret`), which is [never sent to the server](https://developer.mozilla.org/en-US/docs/Web/API/URL/hash) by design of the HTTP protocol. VoidDrop focuses entirely on direct, secure **Peer-to-Peer (P2P)** transfers for absolute privacy. All file transfers occur directly between the sender and receiver without any intermediary storage. The server functions exclusively as a transient WebRTC signaling channel and retains zero knowledge of the keys, file names, or contents.
+VoidDrop shares files and folders using end-to-end encryption. The client encrypts the file manifest and contents before sending them over WebRTC. It attempts a direct connection and can use a TURN relay when a direct path is unavailable. Standard P2P transfers require both clients to be online and do not store files on the server.
 
 ---
 
 ## Features
 
 - 🔐 **End-to-End Encryption** — XChaCha20-Poly1305 via libsodium. Keys never leave the client.
-- 🛡️ **Post-Quantum Key Exchange** — Hybrid KEM: ML-KEM-768 (Kyber) + X25519 for P2P sessions.
+- 🛡️ **Post-Quantum Key Exchange** — Hybrid KEM: Kyber768 + X25519 for P2P sessions.
 - 🌐 **Peer-to-Peer Transfer** — Dual WebRTC DataChannels (control + data) with Perfect Negotiation pattern.
 - 📱 **Native Desktop App (Tauri)** — Native client is fully integrated, bypassing standard browser size/memory limits with native directory selection.
-- 📦 **Bundle & Folder Support** — Send entire directories. The receiver gets a file tree preview and can selectively download individual files. Supports isolated directory creation to avoid collisions, and iOS-safe in-memory ZIP package download (`JSZip`) for legacy platforms.
-- 📡 **HMAC-Authenticated Signaling** — WebRTC signaling messages are CBOR-encoded and HMAC-SHA-256 signed with the PSK. The server relays opaque blobs and cannot inject or modify SDP offers.
-- 🧮 **Streaming Crypto** — Files are encrypted/decrypted in a Web Worker using a custom-framed counter-based stream cipher (XChaCha20-Poly1305) via Rust-compiled WebAssembly (`crypto-worker` module) — constant memory usage regardless of file size.
+- 📦 **Bundle & Folder Support** — Send entire directories. The P2P receiver can select files from a paginated list. HTTP downloads also offer a tree view. Supports isolated directory creation to avoid collisions, and iOS-safe in-memory ZIP package download (`JSZip`) for legacy platforms.
+- 📡 **HMAC-Authenticated Signaling** — WebRTC signaling messages are CBOR-encoded and HMAC-SHA-256 signed with the PSK. Peers verify the tags before accepting messages. The signaling relay can read the CBOR payload.
+- 🧮 **Streaming Crypto** — Files are encrypted/decrypted in a Web Worker using a custom-framed counter-based stream cipher (XChaCha20-Poly1305) via libsodium — bounded buffering when writing directly to disk.
 - 🆔 **Anonymous Identity** — Ephemeral Ed25519 keypair generated in the browser per session and stored in session storage. No accounts, no emails, no passwords. Used for secure client-side cryptographic session isolation and prepared for handshake signatures.
 - 🔢 **Monotonic Sequence Protection** — WebRTC signaling messages track sequence numbers (`seq`) per peer connection. The client discards any out-of-order or duplicated signals, preventing transaction replay attacks.
-- 🧹 **Strict Memory Hygiene** — All session keys, temporary key exchange secrets, and intermediate state nonces are scrubbed using `sodium.memzero()` immediately upon session termination, preventing key-extraction from browser RAM.
+- 🧹 **Strict Memory Hygiene** — Session cleanup clears worker key state and overwrites selected byte buffers using `sodium.memzero()` where the runtime exposes those buffers.
 - 🎲 **Cryptographically Secure Nonces** — In-transit manifest encryption generates randomized 24-byte nonces via `crypto.getRandomValues()` instead of fixed zero-nonces, eliminating key-stream reuse vulnerabilities.
-- 📊 **Zero-Knowledge Metrics Telemetry** — Lightweight Prometheus `/metrics` endpoint in the Axum backend to track concurrent rooms, active WebSocket connections, rate limits, and network throughput without capturing personal user data.
+- 📊 **Metrics** — Lightweight Prometheus `/metrics` endpoint in the Axum backend to track concurrent rooms, active WebSocket connections, rate limits, and network throughput without capturing personal user data.
 
 ---
 
 ## Security Model
 
-### What the Server Never Sees
-
-| Information | Server Access |
+| Service | Information it can observe |
 |---|---|
-| File contents | ❌ Never (encrypted client-side) |
-| File names / metadata | ❌ Never (encrypted in manifest) |
-| Decryption key | ❌ Never (URL `#fragment` is not sent to server) |
-| Who uploaded | ❌ Ephemeral Ed25519 pubkey, scrubbed from memory after session close |
-| Who downloaded | ❌ No authentication required for download |
-| P2P file data | ❌ Never touches the server |
-| Signaling content | ❌ CBOR + HMAC-signed (server relays opaque blobs) |
+| Signaling | Connecting IP addresses, room IDs, SDP offers and answers, ICE candidates, and timing |
+| TURN | Connection addresses, encrypted traffic, transfer timing, and traffic volume |
+| Optional HTTP downloads | Published encrypted containers, their sizes, and requested byte ranges |
 
-### What the Server Does Know
+The URL fragment carries the pre-shared key (PSK). Browsers omit the fragment from HTTP requests. The peers authenticate signaling with a key derived from the PSK and use end-to-end encryption for the file manifest and contents.
 
-| Information | Why |
-|---|---|
-| IP addresses | Inherent in TCP connections (use Tor/VPN to mitigate) |
-
-### Threat Model & Verification
-
-VoidDrop is designed to protect against:
-
-- ✅ **Compromised server** — A malicious server operator learns nothing about your files
-- ✅ **Network eavesdropping** — TLS + E2EE double encryption
-- ✅ **Quantum adversaries** — Hybrid ML-KEM-768 + X25519 key exchange
-- ✅ **Signaling MITM** — HMAC-SHA-256 authenticated signaling prevents SDP injection
-- ✅ **Replay attacks** — WebRTC handshake binding & monotonic sequence verification
-- ✅ **Memory extraction** — Automatic `sodium.memzero()` memory scrubbing on session cleanup
+The security model assumes both endpoints run trusted client code. A compromised frontend host or desktop update can serve modified code that reads files and keys. The signaling relay and TURN relay can also interrupt transfers.
 
 > [!NOTE]
 > The security posture of VoidDrop is fully cataloged using the STRIDE threat modeling framework in [threat_model.md](docs/threat_model.md).
@@ -84,7 +65,7 @@ VoidDrop is designed to protect against:
 graph TB
     subgraph CLIENT ["Browser / Tauri App"]
         UI["SvelteKit 5 UI\nTauri Dialogs & Native FS"]
-        CW["Crypto Web Worker\nlibsodium WASM + ML-KEM-768"]
+        CW["Crypto Web Worker\nlibsodium WASM + Kyber768"]
         WR["WebRTC Engine\nPerfect Negotiation + HMAC"]
         UI <--> CW
         UI <--> WR
@@ -93,7 +74,7 @@ graph TB
     WR -- "P2P Mode\n(signaling & rate limits)" --> WS
 
     subgraph SERVER ["Server"]
-        WS["WebSocket Relay (Axum)\nOpaque relay\nUUID rooms, max 1000"]
+        WS["WebSocket Relay (Axum)\nAuthenticated signaling\nUUID rooms, max 1000"]
         PM["Prometheus Telemetry\nEndpoint: /metrics"]
         WS --> PM
     end
@@ -116,7 +97,7 @@ PSK (32 bytes, from URL fragment — never sent to server)
   │
   ├── HKDF-SHA-256(PSK, "signaling-mac") → k_hmac (Signaling HMAC integrity)
   │
-  └── Mixed with SharedSecret (ML-KEM-768 + X25519 hybrid exchange)
+  └── Mixed with SharedSecret (Kyber768 + X25519 hybrid exchange)
         │
         ├── HKDF-SHA-256(PSK || SharedSecret, "manifest")     → k_manifest
         └── HKDF-SHA-256(PSK || SharedSecret, "p2p-seg-base") → k_stream
@@ -135,10 +116,10 @@ PSK (32 bytes, from URL fragment — never sent to server)
 | Purpose | Algorithm | Implementation |
 |---|---|---|
 | Manifest encryption | XChaCha20-Poly1305 (AEAD) | Rust WASM (crypto-worker) with randomized nonces |
-| Stream encryption | Custom framed stream cipher (XChaCha20-Poly1305) | Rust WASM (crypto-worker) |
+| Stream encryption | Custom framed stream cipher (XChaCha20-Poly1305) | libsodium in Web Workers |
 | Key derivation | HKDF-SHA-256 | WebCrypto API |
 | Signaling MAC | HMAC-SHA-256 | WebCrypto API |
-| Key exchange (P2P) | X25519 + ML-KEM-768 | libsodium + custom WASM |
+| Key exchange (P2P) | X25519 + Kyber768 | libsodium + custom WASM |
 | Upload signing | Ed25519 | WebCrypto API |
 | Signaling encoding | CBOR | cbor-x |
 | Memory Scrubbing | libsodium memzero | libsodium-wrappers |
@@ -150,7 +131,7 @@ PSK (32 bytes, from URL fragment — never sent to server)
 ### Frontend / Desktop Client
 - **Framework**: SvelteKit 5 + TypeScript (using Svelte 5 Native `$state` Class properties)
 - **Desktop Wrapper**: Tauri 2 (bypasses browser memory limits, native file selection)
-- **Crypto**: libsodium-wrappers (WASM) + custom ML-KEM-768 WASM module
+- **Crypto**: libsodium-wrappers (WASM) + custom Kyber768 WASM module
 - **P2P**: Native WebRTC API with Perfect Negotiation and Sequence Tracking
 - **ZIP Packaging**: JSZip (high-performance fallback for iOS and folder downloads)
 - **Bundler**: Vite
@@ -183,7 +164,7 @@ PSK (32 bytes, from URL fragment — never sent to server)
 ### 1. Start Infrastructure
 
 ```bash
-docker compose up -d
+docker compose up -d coturn
 ```
 
 This starts the Coturn TURN server and Caddy reverse proxy.
@@ -219,37 +200,23 @@ Starts on `http://localhost:5173`.
 
 ## Self-Hosting
 
-VoidDrop is designed to be self-hosted. The server is intentionally "blind" — even a malicious host cannot access your files.
-
-### Environment Variables
-
-#### Backend (`backend/.env`)
-```env
-# CORS origins (comma-separated)
-CORS_ORIGINS=https://your-domain.com,http://localhost:5173
-
-# Maximum concurrent rooms (default: 1000)
-MAX_ROOMS=1000
-```
-
-#### Frontend (`frontend/.env`)
-```env
-PUBLIC_API_BASE=https://api.your-domain.com
-
-# Optional: TURN server for NAT traversal
-PUBLIC_TURN_URL=turn:your-server:3478
-PUBLIC_TURN_USERNAME=turnuser
-PUBLIC_TURN_CREDENTIAL=your-turn-password
-```
-
 ### Production Deployment
 
-1. Point your domain DNS to your server
-2. Configure TLS (Caddy handles this automatically)
-3. Set `CORS_ORIGINS` and `MAX_ROOMS` in `backend/.env`
-4. Update `PUBLIC_API_BASE` in `frontend/.env`
-5. Build the frontend: `npm run build`
-6. Run the backend: `cargo run --release`
+1. Point the DNS records for the frontend and API at the VPS. Use **DNS only** for both records if traffic must connect directly to Caddy. Publish AAAA records only if the VPS serves HTTPS over IPv6.
+2. Copy `.env.example` to `.env`. Set `TURN_SERVER_URL`, `TURN_SHARED_SECRET`, and `CORS_ORIGINS`. The TURN shared secret must match Coturn. The production Compose stack expects a separately managed Coturn service. Configure the relay egress policy and bandwidth on that service. The supplied standalone Coturn configuration blocks private and local peer destinations and applies bandwidth limits.
+3. Set `TURN_PROXY_TOKEN` to a separate random alphanumeric token of at least 32 characters for the Caddy-to-backend connection.
+4. In `frontend/.env`, set `PUBLIC_API_BASE=https://api.voiddrop.ru` and run `npm run build` in `frontend`. When using other domains, update the site addresses in `Caddyfile.prod`, the frontend CSP, and `CORS_ORIGINS`.
+5. Confirm which services own TCP 80 and 443 before running `docker compose -f docker-compose.prod.yml up -d --build` on the Linux VPS. If an existing gateway already owns those ports, add these routes to that gateway instead. The supplied Caddy config uses HTTP/1.1 and HTTP/2 and serves certificate challenges directly.
+
+Clients obtain TURN credentials automatically using a session token issued to their live signaling WebSocket. The production backend verifies the proxy token and the client's room session, and limits TURN requests per client IP. The backend is bound to loopback, and the public API blocks `/health` and `/metrics`.
+
+Size Coturn's `max-bps` per allocation against its `bps-capacity` for the whole service. For example, `max-bps=250000` and `bps-capacity=2000000` leave room for eight allocations at the full per-allocation rate. Allow enough slots for both peers to gather UDP and TCP candidates and for old allocations to overlap during an ICE restart. An exhausted bandwidth budget returns TURN error 486 even when the separate allocation-count quotas have room.
+
+### Optional HTTP Downloads
+
+Set `OFFLINE_DOWNLOAD_DIR` for the backend process to a directory of pre-published encrypted VoidDrop containers named `<id>.vdd`. For a containerized backend, mount that directory read-only and set the variable to its path inside the container. Use IDs with at least 128 bits of randomness and keep each published ID immutable. The link format is `https://voiddrop.ru/f/<id>#<64-hex-character-PSK>`.
+
+Serve only encrypted containers from that directory. Anyone who knows an ID can fetch its ciphertext. The backend supports HTTP byte ranges and has no upload or listing endpoint. The sender UI continues to create P2P links. Publishing an HTTP container is a separate, operator-managed workflow.
 
 ---
 
@@ -261,7 +228,7 @@ VoidDrop/
 │   └── src/
 │       ├── main.rs              # App state, room GC, router, port fallback, Prometheus telemetry metrics
 │       ├── middleware.rs         # Rate limiting (token bucket per IP)
-│       ├── tests.rs              # 19 backend integration tests (CORS, Rate limits, GC)
+│       ├── tests.rs              # Backend integration tests (CORS, Rate limits, GC)
 │       └── handlers/
 │           ├── ws.rs             # WebSocket signaling relay
 │           └── turn.rs           # Dynamic TURN credentials generator with tracing logs
@@ -272,7 +239,6 @@ VoidDrop/
 │       ├── lib/
 │       │   ├── components/       # Reusable modular UI components
 │       │   │   ├── TitleBar.svelte       # App header window controls
-│       │   │   ├── ThemeToggle.svelte    # Light/Dark mode switcher
 │       │   │   ├── SenderView.svelte     # File dropping & transmission dashboard
 │       │   │   ├── ReceiverView.svelte   # Room selection & download console
 │       │   │   ├── DropZone.svelte       # Drag and drop overlay
@@ -288,25 +254,24 @@ VoidDrop/
 │       │   │   ├── senderEngine.ts         # File chunking, P2P channels init
 │       │   │   ├── receiverEngine.ts       # File writing, stream slicing, ZIP packager
 │       │   │   └── cryptoOrchestrator.ts   # Worker messages & signaling broker
-│       │   ├── worker/           # Crypto Web Worker (libsodium + ML-KEM WASM)
+│       │   ├── worker/           # Crypto Web Worker (libsodium + Kyber768 WASM)
 │       │   │   ├── crypto.worker.ts        # Background thread encrypting/decrypting data
-│       │   │   └── service-worker.ts       # Offline PWA TypeScript service worker
+│       │   │   └── service-worker.ts       # Retires legacy PWA registrations
 │       │   ├── network/          # WebRTC P2P engine with sequence checking
 │       │   ├── i18n.svelte.ts    # Minimal localization dictionary wrapper
-│       │   ├── identity.ts       # Ed25519 ephemeral identity keys
 │       │   ├── isTauri.ts        # Desktop environment detector
 │       │   ├── tauriFs.ts        # Native recursive directory traversing
 │       │   └── fileTree.ts       # File/directory tree parser & central junk-file filter
 │       └── routes/
 │           └── +page.svelte      # Main application entry point (decomposed)
-├── crypto-worker/               # ML-KEM-768 WASM module (Rust)
+├── crypto-worker/               # Kyber768 WASM module (Rust)
 ├── docs/                        # Project specifications & threat models
 │   ├── protocol_v1_spec.md      # VoidDrop Protocol v1 specification
 │   ├── threat_model.md          # Comprehensive STRIDE threat model
 │   ├── verification/
 │   │   └── voiddrop.pv         # Applied Pi-Calculus ProVerif formal model
 │   └── fix_docker.ps1           # Windows docker network Coturn workaround
-├── docker-compose.yml           # Pure Coturn & Caddy services (no Postgres/MinIO dependencies)
+├── docker-compose.yml           # Standalone Coturn service (no Postgres/MinIO dependencies)
 └── Caddyfile                    # Reverse proxy config
 ```
 
@@ -338,26 +303,7 @@ cd frontend
 npx vitest run
 ```
 
-**197 tests** across 16 test files:
-
-| Test Suite | Tests | Coverage |
-|---|---|---|
-| `crypto.test.ts` | 15 | Crypto roundtrips, key derivation, AAD binding, TAG_FINAL, tampered data |
-| `manifest.test.ts` | 19 | Manifest CBOR encoding/decoding, zero-byte files, Unicode, large bundles |
-| `e2e-crypto.test.ts` | 10 | Full encrypt→decrypt pipeline: single files, bundles, wrong keys, 1MB integrity |
-| `fileTree.test.ts` | 30 | File tree building, filtering, sorting, manifest builder, size estimation |
-| `senderEngine.test.ts` | 13 | File chunking with batching, zero-byte files, data integrity |
-| `receiverEngine.test.ts` | 19 | Chunk slicing across file boundaries, write queue, re-entrancy protection |
-| `webrtc.test.ts` | 27 | Frame protocol, Global Header format, ICE/TURN fallback, WS URL derivation, Signal Sequence tracking |
-| `webrtc-hmac.test.ts` | 7 | HMAC sign/verify, tamper detection, key isolation |
-| `psk.test.ts` | 15 | PSK hex parsing and validation |
-| `stream-deframing.test.ts` | 12 | Frame splitting, buffering, retry |
-| `identity.test.ts` | 3 | Ed25519 keypair generation, payload signing |
-| `isTauri.test.ts` | 3 | Checks Tauri desktop environment flags |
-| `QrCode.test.ts` | 3 | Validates QR code generation and link binding |
-| `originTranslation.test.ts` | 5 | Verifies window location and origin translation helpers |
-| `localDiscovery.test.ts` | 7 | Verifies local LAN peer multicast discovery |
-| `tauriFs.test.ts` | 9 | Tests Tauri native filesystem writing bridge |
+Vitest covers worker startup, manifest validation, file selection, source changes, transfer progress, cancellation, output cleanup, WebRTC recovery and the Tauri filesystem bridge.
 
 ### Backend Integration Tests (Cargo)
 
@@ -366,28 +312,24 @@ cd backend
 cargo test
 ```
 
-**19 integration tests** covering:
+Backend coverage includes HTTP byte ranges and the following behaviors.
+
 - Room allocation & duplicate request handling
 - Atomic DashMap rate limiting (token bucket depletion & IP grouping)
 - WebSocket route protection & invalid Room ID/UUID format validation
 - Prometheus `/metrics` payload formatting
 - CORS preflight validation & IP extraction from trust proxies
 
-### End-to-End P2P Tests (Playwright)
+### Browser tests (Playwright)
 
 ```bash
 cd frontend
-npx playwright test
+npx playwright install chromium
+npx playwright test e2e/frontend.spec.ts
+VOIDDROP_SMOKE_LOCAL=1 VOIDDROP_SMOKE_OFFLINE_DIR="$(mktemp -d)" npm run test:smoke
 ```
 
-**14 E2E tests** covering full end-to-end P2P file transfers:
-- Basic single file transmission
-- Large files transmission (> 256KB limits verification)
-- Multiple receivers simultaneous download flow
-- Folder transfer with tree building and metadata assembly
-- Network/WebRTC offline fallback behavior
-- Rate limiting bucket exhaustion (dynamic TURN credentials token buckets)
-- Ephemeral rooms pruning and history capping limits
+The local smoke suite starts the Rust server and a static frontend build. It exercises P2P transfers, HTTP downloads, cancellation, ZIP fallback and recovery from failed worker startup. Use a dedicated temporary directory for the HTTP fixtures. Public proxy and TURN checks require separate deployment settings.
 
 ---
 
@@ -395,7 +337,7 @@ npx playwright test
 
 - [x] E2EE with XChaCha20-Poly1305 secretstream
 - [x] WebRTC P2P with Perfect Negotiation
-- [x] Post-Quantum hybrid KEM (ML-KEM-768 + X25519)
+- [x] Post-Quantum hybrid KEM (Kyber768 + X25519)
 - [x] Bundle & Directory support (recursive traversing with selective extraction)
 - [x] Isolated directory receiver folders (prevents name collisions)
 - [x] High-performance ZIP fallback download (iOS/mobile and folder downloads)
@@ -413,7 +355,8 @@ npx playwright test
 - [x] libsodium cryptographically secure memory scrubbing (`sodium.memzero`)
 - [x] Prometheus Metrics Telemetry Integration
 - [x] Playwright P2P E2E Integration Suite
-- [x] Resumable P2P transfer (per-segment key derivation in protocol v2)
+- [x] ICE recovery while the WebRTC data channels remain open
+- [ ] Resume P2P after a channel closes (currently requires a new invitation)
 - [ ] CLI client for headless environments
 
 ---

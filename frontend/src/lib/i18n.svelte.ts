@@ -1,68 +1,200 @@
-import { browser } from '$app/environment';
+export type Locale = 'en' | 'ru';
 
-export type Locale = 'en';
-
-export const dictionaries = {
-    en: {
-        title: "Direct, serverless file streaming",
-        tag: "Zero Knowledge",
-        desc: "Direct, secure P2P transfers between devices. Zero-knowledge end-to-end encryption (XChaCha20-Poly1305 + ML-KEM) is performed entirely in your browser. Your files stream directly to the recipient and never touch any servers.",
-        selectFiles: "Select Files",
-        selectFolder: "Select Folder",
-        receiveStream: "Receive Stream",
-        pastePlaceholder: "Paste link or code here...",
-        open: "Open",
-        waitingReceiver: "Waiting for receiver...",
-        shareDesc: "Share this direct encrypted link with the receiver:",
-        cancelSession: "Cancel Session",
-        cancel: "Cancel",
-        connectingPeer: "Connecting Peer...",
-        establishingHandshake: "Establishing secure, direct WebRTC handshake...",
-        peerConnected: "Peer Connected",
-        sendingManifest: "Sending cryptographic manifest...",
-        receivingStream: "Receiving Encrypted Stream...",
-        streamingSecurely: "Streaming Files Securely...",
-        saving: "Saving",
-        fileOf: "File {index} of {total}",
-        cancelTransfer: "Cancel Transfer",
-        transferComplete: "Transfer Complete!",
-        allFilesVerified: "All files verified and saved securely.",
-        sendAnother: "Send Another",
-        transferError: "Transfer Error",
-        tunnelDisconnected: "Direct tunnel disconnected or session terminated.",
-        goHome: "Go Home",
-        bundleReady: "Bundle Ready!",
-        scanning: "Scanning files...",
-        pleaseWaitScan: "Please wait while we process the directory tree.",
-        specification: "Specification",
-        loadingEngine: "Loading Engine...",
-        createSession: "Create P2P Session",
-        files: "files",
-        toastCopied: "Link copied!",
-        toastCopyFailed: "Failed to copy. Please copy manually."
-    }
+const messages = {
+    pageTitle: { en: "VoidDrop | Private file transfer", ru: "VoidDrop | Приватная передача файлов" },
+    timeout: { en: "Timed out reading {name}", ru: "Истекло время чтения файла «{name}»" },
+    ram: { en: "Browser download", ru: "Загрузки браузера" },
+    zipRam: { en: "ZIP archive in memory", ru: "ZIP-архив в памяти" },
+    localFile: { en: "Local file", ru: "Файл на устройстве" },
+    title: { en: "Share files.", ru: "Делитесь файлами." },
+    private: { en: "Privately.", ru: "Приватно." },
+    tag: { en: "Encrypted", ru: "Зашифровано" },
+    desc: { en: "Send files directly between devices. No registration. End-to-end encrypted.", ru: "Передавайте файлы между устройствами без регистрации. Сквозное шифрование защищает содержимое." },
+    selectFiles: { en: "Add Files", ru: "Добавить файлы" },
+    selectFolder: { en: "Add Folder", ru: "Добавить папку" },
+    receiveStream: { en: "Receive Files", ru: "Получить файлы" },
+    pastePlaceholder: { en: "Link or code", ru: "Ссылка или код" },
+    open: { en: "Open", ru: "Открыть" },
+    waitingReceiver: { en: "Waiting for receiver...", ru: "Ждём получателя" },
+    shareDesc: { en: "Share this link or QR code with the receiver.", ru: "Отправьте получателю ссылку или покажите QR-код." },
+    stay: { en: "Keep this tab open until the transfer is complete.", ru: "Не закрывайте вкладку до завершения передачи." },
+    cancelSession: { en: "Cancel Session", ru: "Отменить передачу" },
+    cancel: { en: "Cancel", ru: "Отменить" },
+    connectingPeer: { en: "Connecting Peer...", ru: "Подключаемся" },
+    establishingHandshake: { en: "Setting up an encrypted connection…", ru: "Устанавливаем защищённое соединение…" },
+    peerConnected: { en: "Peer Connected", ru: "Соединение установлено" },
+    receivingStream: { en: "Receiving files", ru: "Получаем файлы" },
+    streamingSecurely: { en: "Sending files", ru: "Отправляем файлы" },
+    saving: { en: "Saving", ru: "Сохраняем" },
+    skipping: { en: "Skipping", ru: "Пропускаем" },
+    fileOf: { en: "File {index} of {total}", ru: "Файл {index} из {total}" },
+    cancelTransfer: { en: "Cancel Transfer", ru: "Отменить передачу" },
+    transferComplete: { en: "Transfer Complete!", ru: "Передача завершена" },
+    allFilesVerified: { en: "All files verified and saved securely.", ru: "Все файлы проверены и сохранены." },
+    sendAnother: { en: "Send Another", ru: "Отправить ещё" },
+    transferError: { en: "Transfer Error", ru: "Ошибка передачи" },
+    tunnelDisconnected: { en: "The connection failed or the session ended.", ru: "Соединение прервано или сеанс завершён." },
+    goHome: { en: "Go Home", ru: "На главную" },
+    bundleReady: { en: "Files Ready", ru: "Файлы готовы" },
+    scanning: { en: "Scanning files...", ru: "Проверяем файлы…" },
+    pleaseWaitScan: { en: "Reading the list of files and folders.", ru: "Читаем список файлов и папок." },
+    specification: { en: "Specification", ru: "Как это работает" },
+    loadingEngine: { en: "Loading Engine...", ru: "Подготовка…" },
+    createSession: { en: "Create Share Link", ru: "Создать ссылку" },
+    toastCopied: { en: "Link copied!", ru: "Ссылка скопирована" },
+    toastCopyFailed: { en: "Failed to copy. Please copy manually.", ru: "Не удалось скопировать. Скопируйте ссылку вручную." },
+    theme: { en: "Toggle Dark/Light Mode", ru: "Переключить тему" },
+    language: { en: "Switch to Russian", ru: "Переключить на английский" },
+    drop: { en: "Drag and drop files here", ru: "Перетащите файлы сюда" },
+    browse: { en: "or click to browse", ru: "или нажмите для выбора" },
+    tap: { en: "Tap to choose files", ru: "Нажмите, чтобы выбрать файлы" },
+    retry: { en: "Retry loading engine", ru: "Попробовать снова" },
+    failed: { en: "The crypto engine could not start. Check your connection and try again.", ru: "Не удалось запустить шифрование. Проверьте подключение и попробуйте снова." },
+    filtered: { en: "Search only filters the list. The invitation includes all {n} files.", ru: "Поиск меняет только список на экране. По ссылке будут доступны все файлы ({n})." },
+    list: { en: "List", ru: "Список" },
+    tree: { en: "Tree", ru: "Дерево" },
+    noTree: { en: "Tree view is disabled during search", ru: "Во время поиска доступен только список" },
+    search: { en: "Search files...", ru: "Найти файл" },
+    sort: { en: "Sort files", ru: "Сортировка" },
+    az: { en: "Name (A-Z)", ru: "Имя (А–Я)" },
+    za: { en: "Name (Z-A)", ru: "Имя (Я–А)" },
+    large: { en: "Size (Largest first)", ru: "Сначала большие" },
+    small: { en: "Size (Smallest first)", ru: "Сначала маленькие" },
+    removeAll: { en: "Remove all files", ru: "Убрать все файлы" },
+    remove: { en: "Remove file", ru: "Убрать файл" },
+    removeFolder: { en: "Remove entire folder", ru: "Убрать папку" },
+    noMatches: { en: "No files match your search.", ru: "По вашему запросу ничего не найдено." },
+    page: { en: "Page {n} of {total}", ru: "Страница {n} из {total}" },
+    prev: { en: "Prev", ru: "Назад" },
+    next: { en: "Next", ru: "Далее" },
+    copy: { en: "Copy", ru: "Копировать" },
+    link: { en: "Share link", ru: "Ссылка на файлы" },
+    waitingChoice: { en: "Waiting for the receiver to choose files and a destination.", ru: "Получатель выбирает файлы и место сохранения." },
+    confirmed: { en: "Progress shows bytes confirmed by the receiver.", ru: "Показан объём, подтверждённый получателем." },
+    waitingAck: { en: "Waiting for confirmation. The receiver may already have saved the files.", ru: "Ждём подтверждения. Возможно, получатель уже сохранил файлы." },
+    stopWaiting: { en: "Stop waiting", ru: "Прекратить ожидание" },
+    browserDone: { en: "Files verified. Browser download requested.", ru: "Файлы проверены и переданы браузеру для скачивания." },
+    readError: { en: "Could not read “{name}”. Check that the file is accessible and select it again.", ru: "Не удалось прочитать «{name}». Проверьте доступ к файлу и выберите его заново." },
+    readd: { en: "Add the unreadable file again before creating a new invitation.", ru: "Снова добавьте недоступный файл перед созданием ссылки." },
+    review: { en: "Review file selection", ru: "Проверить список файлов" },
+    noAck: { en: "No confirmation received. Check with the receiver before sending again.", ru: "Нет подтверждения. Перед повторной отправкой уточните у получателя, сохранились ли файлы." },
+    newLink: { en: "Create new invitation", ru: "Создать новую ссылку" },
+    processing: { en: "Processing files…", ru: "Обрабатываем файлы…" },
+    finishing: { en: "Finishing the save. Keep this page open.", ru: "Завершаем сохранение. Не закрывайте страницу." },
+    partial: { en: "Already saved {n} file(s) in {path}.", ru: "Уже сохранено файлов в «{path}» — {n}." },
+    partialOf: { en: "Already saved {n} of {total} files in {path}.", ru: "В «{path}» уже сохранено {n} из {total}." },
+    incoming: { en: "Incoming Files", ru: "Входящие файлы" },
+    summary: { en: "{n} / {total} selected — {size} total", ru: "Выбрано {n} из {total} · {size}" },
+    selectAll: { en: "Select All", ru: "Выбрать все" },
+    clear: { en: "Clear", ru: "Снять выбор" },
+    zipLimit: { en: "ZIP archives must be smaller than 4 GiB. Select fewer files or save to a folder.", ru: "Размер ZIP должен быть меньше 4 ГиБ. Выберите меньше файлов или сохраните их в папку." },
+    memoryLimit: { en: "This browser can download up to 512 MiB in memory. Select fewer files or use a browser with disk access.", ru: "Браузер может загрузить в память до 512 МиБ. Выберите меньше файлов или браузер с записью на диск." },
+    downloadAll: { en: "Download All", ru: "Скачать всё" },
+    downloadSelected: { en: "Download Selected", ru: "Скачать выбранные" },
+    downloadFile: { en: "Download File", ru: "Скачать файл" },
+    downloadZip: { en: "Download as ZIP", ru: "Скачать ZIP" },
+    qr: { en: "Generating QR code…", ru: "Создаём QR-код…" },
+    trace: { en: "Connection Trace", ru: "Журнал соединения" },
+    sender: { en: "Sender", ru: "Отправитель" },
+    receiver: { en: "Receiver", ru: "Получатель" },
+    negotiating: { en: "Negotiating", ru: "Подключение" },
+    speed: { en: "Speed", ru: "Скорость" },
+    eta: { en: "Time left", ru: "Осталось" },
+    perSecond: { en: "/s", ru: "/с" },
+    second: { en: "s", ru: "с" },
+    minute: { en: "min", ru: "мин" },
+    hour: { en: "h", ru: "ч" },
+    progress: { en: "Transfer progress", ru: "Ход передачи" },
+    lan: { en: "Local network", ru: "Локальная сеть" },
+    p2p: { en: "Direct connection", ru: "Прямое соединение" },
+    relay: { en: "Encrypted relay", ru: "Через ретранслятор" },
+    unknown: { en: "Connecting…", ru: "Подключение…" },
+    ms: { en: "ms", ru: "мс" },
+    reconnect: { en: "Reconnecting · attempt {n}", ru: "Восстановление связи · попытка {n}" },
+    peak: { en: "Peak", ru: "Пик" },
+    close: { en: "Close", ru: "Закрыть" },
+    closeSpec: { en: "Close specification", ru: "Закрыть описание" },
+    specTitle: { en: "Technical Specification", ru: "Как работает VoidDrop" },
+    specLead: { en: "Encrypted transfers between devices", ru: "Защищённая передача между устройствами" },
+    keys: { en: "Key exchange", ru: "Обмен ключами" },
+    keyInfo: { en: "Your browser generates a secret for the link. The devices combine Kyber768 and X25519 to agree on session keys.", ru: "Браузер создаёт секретный ключ для ссылки. Устройства используют Kyber768 и X25519 для согласования ключей сеанса." },
+    encryption: { en: "End-to-end encryption", ru: "Сквозное шифрование" },
+    encryptInfo: { en: "VoidDrop encrypts the file list and contents with XChaCha20-Poly1305 before sending them. The secret follows # in the link and is omitted from HTTP requests. Only share the link with the intended receiver.", ru: "VoidDrop шифрует список и содержимое файлов с помощью XChaCha20-Poly1305 до отправки. Секрет после знака # не входит в HTTP-запросы. Передавайте ссылку только получателю." },
+    route: { en: "Connection", ru: "Соединение" },
+    routeInfo: { en: "A WebSocket coordinates the connection. WebRTC sends encrypted data directly when possible. Otherwise, a TURN server relays it. Both devices must stay online during a live transfer.", ru: "WebSocket помогает устройствам установить соединение. WebRTC передаёт зашифрованные данные напрямую, а если это невозможно, через TURN-сервер. Оба устройства должны оставаться в сети до конца передачи." },
+    integrity: { en: "Verification", ru: "Проверка целостности" },
+    verifyInfo: { en: "The receiver verifies each encrypted block, the final marker and the file sizes. Files saved before an interruption remain in the destination folder.", ru: "Получатель проверяет каждый зашифрованный блок, признак завершения и размеры файлов. Если соединение прервётся, уже сохранённые файлы останутся в выбранной папке." },
+    loadingFile: { en: "Opening file…", ru: "Открываем файл…" },
+    ready: { en: "File Ready", ru: "Файл готов" },
+    httpSummary: { en: "Files selected for saving · {n} ({size}). The full encrypted bundle ({total} of file data) will be read.", ru: "Выбрано файлов для сохранения — {n} ({size}). Будет прочитан весь зашифрованный набор ({total} данных)." },
+    saveFiles: { en: "Save Files", ru: "Сохранить файлы" },
+    saveFile: { en: "Save File", ru: "Сохранить файл" },
+    active: { en: "Downloading files", ru: "Скачиваем файлы" },
+    downloadRequested: { en: "Download requested", ru: "Загрузка передана браузеру" },
+    downloadComplete: { en: "Download Complete!", ru: "Загрузка завершена" },
+    checkBrowser: { en: "File verified. Check the browser downloads to confirm saving.", ru: "Файл проверен. Проверьте сохранение в загрузках браузера." },
+    saved: { en: "File verified and saved.", ru: "Файл проверен и сохранён." },
+    error: { en: "Error", ru: "Ошибка" },
+    cancelled: { en: "Download cancelled.", ru: "Загрузка отменена." },
+    unavailable: { en: "Connection failed or file is unavailable.", ru: "Нет соединения или файл недоступен." },
+    reload: { en: "Reload Application", ru: "Перезагрузить" },
+    unexpected: { en: "Something went wrong", ru: "Что-то пошло не так" },
+    skipped: { en: "Skipped {n} system, temporary, duplicate or unsupported entries. Check the file list.", ru: "Пропущено записей — {n}. Это системные, временные, повторяющиеся или неподдерживаемые файлы. Проверьте список." },
+    workerError: { en: "The crypto engine failed. Reload VoidDrop to try again.", ru: "Ошибка шифрования. Перезагрузите страницу и попробуйте снова." },
+    leave: { en: "Stop the current session and leave this transfer?", ru: "Остановить передачу и выйти?" },
+    invalid: { en: "Invalid VoidDrop link", ru: "Неверная ссылка VoidDrop" },
+    waitSave: { en: "Wait for the file to finish saving.", ru: "Дождитесь завершения сохранения." },
+    signalError: { en: "Could not reach the signaling server.", ru: "Не удалось связаться с сервером соединений." },
+    noConfirmation: { en: "The receiver did not confirm transfer completion.", ru: "Получатель не подтвердил завершение передачи." },
+    openError: { en: "Could not open VoidDrop link", ru: "Не удалось открыть ссылку VoidDrop" },
+    waitEngine: { en: "Crypto engine is still loading. Please try again.", ru: "Шифрование ещё загружается. Попробуйте ещё раз." },
+    memoryDisk: { en: "In-memory downloads are limited to 512 MiB. Choose fewer files or save directly to disk.", ru: "В память можно загрузить до 512 МиБ. Выберите меньше файлов или сохраните их на диск." },
+    channelLimit: { en: "The data channel cannot carry this file list. Ask the sender for a smaller bundle.", ru: "Список файлов слишком большой. Попросите отправителя разбить его на части." },
+    zipError: { en: "ZIP size limit exceeded. Choose fewer files or download to a folder.", ru: "Превышен лимит ZIP. Выберите меньше файлов или скачайте их в папку." },
+    blocked: { en: "Folder access was blocked. Downloading the selected files as a ZIP instead.", ru: "Нет доступа к папке. Скачаем выбранные файлы в ZIP-архиве." },
+    fileBlocked: { en: "The selected file is blocked by the browser. Downloading to RAM...", ru: "Браузер запретил запись файла. Загружаем в память…" },
+    webrtcError: { en: "Could not start WebRTC in this browser.", ru: "Не удалось запустить WebRTC в этом браузере." },
+    memoryWrite: { en: "In-memory downloads are limited to 512 MiB. Choose fewer files or use a writable destination.", ru: "В память можно загрузить до 512 МиБ. Выберите меньше файлов или доступную для записи папку." },
+    folderEmpty: { en: "Selected folder is empty", ru: "Выбранная папка пуста" },
+    tooMany: { en: "Too many files selected", ru: "Выбрано слишком много файлов" },
+    tooLong: { en: "Too many files or file paths are too long", ru: "Слишком много файлов или слишком длинные пути" },
+    tooLarge: { en: "Selection is too large", ru: "Слишком большой объём файлов" },
+    scanLimit: { en: "Scan limit reached before duplicate filtering. Add fewer entries or shorten the paths.", ru: "До удаления дубликатов достигнут лимит проверки. Добавьте меньше файлов или сократите пути." },
+    listLimit: { en: "File list too large. Add fewer files or shorten the paths.", ru: "Список слишком большой. Добавьте меньше файлов или сократите пути." },
+    readSelection: { en: "Could not read selection.", ru: "Не удалось прочитать выбранные файлы." },
+    readDrop: { en: "Could not read dropped files.", ru: "Не удалось прочитать перетащенные файлы." },
+    pickFile: { en: "Failed to select files", ru: "Не удалось выбрать файлы" },
+    pickFolder: { en: "Failed to select folder", ru: "Не удалось выбрать папку" },
+    receiverLeft: { en: "The receiver disconnected during setup. Create a new invitation.", ru: "Получатель отключился. Создайте новую ссылку." },
+    senderLeft: { en: "The sender did not respond. Check the link and try again.", ru: "Отправитель не ответил. Проверьте ссылку и попробуйте снова." },
 };
 
-class I18nManager {
-    currentLocale = $state<Locale>('en');
+function initialLocale(): Locale {
+    if (typeof window === 'undefined' || typeof navigator === 'undefined') return 'en';
+    try {
+        const saved = localStorage.getItem('voiddrop-language');
+        if (saved === 'en' || saved === 'ru') return saved;
+    } catch { /* Private browsing may disable storage. */ }
+    return /^ru(?:-|$)/i.test(navigator.language) ? 'ru' : 'en';
+}
 
-    constructor() {
-        this.currentLocale = 'en';
-    }
+class I18nManager {
+    currentLocale = $state<Locale>(initialLocale());
 
     setLocale(locale: Locale) {
-        this.currentLocale = 'en';
+        this.currentLocale = locale;
+        try { localStorage.setItem('voiddrop-language', locale); } catch { /* Use this tab only. */ }
     }
 
-    t(key: keyof typeof dictionaries['en'], params?: Record<string, string | number>): string {
-        const dict = dictionaries['en'];
-        let text = dict[key] || String(key);
-        if (params) {
-            for (const [k, v] of Object.entries(params)) {
-                text = text.replace(`{${k}}`, String(v));
-            }
-        }
-        return text;
+    t(key: keyof typeof messages, params?: Record<string, string | number>): string {
+        const text = messages[key][this.currentLocale];
+        return params ? text.replace(/\{(\w+)\}/g, (match, name) => String(params[name] ?? match)) : text;
+    }
+
+    fileCount(n: number): string {
+        if (this.currentLocale === 'en') return n + (n === 1 ? ' file' : ' files');
+        const form = new Intl.PluralRules('ru').select(n);
+        return n + (form === 'one' ? ' файл' : form === 'few' ? ' файла' : ' файлов');
     }
 }
 

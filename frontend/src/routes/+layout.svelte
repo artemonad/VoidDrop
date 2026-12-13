@@ -1,5 +1,11 @@
 <script lang="ts">
 	import "../global/global.css";
+    import { i18n } from "$lib/i18n.svelte";
+
+    $effect(() => {
+        document.documentElement.lang = i18n.currentLocale;
+        document.title = i18n.t('pageTitle');
+    });
 	import { onMount } from "svelte";
 	import { isTauri } from "$lib/isTauri";
 
@@ -7,12 +13,15 @@
 
 	onMount(() => {
 		if ('serviceWorker' in navigator && !isTauri()) {
-			navigator.serviceWorker.register('/service-worker.js')
+			navigator.serviceWorker.getRegistration('/')
 				.then((registration) => {
-					console.log('[PWA] Service Worker registered with scope:', registration.scope);
+					const worker = registration?.installing ?? registration?.waiting ?? registration?.active;
+					if (worker?.scriptURL === new URL('/service-worker.js', location.origin).href) {
+						return registration?.update();
+					}
 				})
 				.catch((error) => {
-					console.error('[PWA] Service Worker registration failed:', error);
+					console.warn('[PWA] Service worker cleanup update failed:', error);
 				});
 		}
 	});
@@ -23,9 +32,9 @@
 	{#snippet failed(error, reset)}
 		<div class="boundary-error-container">
 			<div class="boundary-error-card">
-				<h1>Something went wrong</h1>
+				<h1>{i18n.t('unexpected')}</h1>
 				<p class="error-msg">{error instanceof Error ? error.message : String(error)}</p>
-				<button onclick={() => window.location.reload()}>Reload Application</button>
+				<button onclick={() => window.location.reload()}>{i18n.t('reload')}</button>
 			</div>
 		</div>
 

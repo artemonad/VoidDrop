@@ -3,19 +3,21 @@
 ## 1. Introduction and Protocol Architecture
 VoidDrop is an end-to-end encrypted (E2EE) protocol designed for secure and confidential peer-to-peer (P2P) transmission of files and directories within web browsers and desktop environments.
 
-The architecture is built on a "zero-trust" signaling relay philosophy. All actual data transmission occurs directly between the Sender and the Receiver via WebRTC DataChannels. The transient, intermediary WebSocket signaling server is utilized strictly for participant discovery and relaying encrypted signal blobs (SDP offers, answers, and ICE candidates). A TURN server (e.g., Coturn) is engaged for media/data relay only when strict NAT or firewall rules prevent direct connection establishment between clients.
+The clients attempt a direct WebRTC connection. They use TURN to relay encrypted traffic when a direct path is unavailable. The WebSocket relay routes CBOR-encoded signaling, including SDP and ICE candidates. Peers authenticate those messages with HMAC. The relay can read the signaling payload and observe connection metadata.
 
 ```mermaid
 graph TD
-    Sender["Sender (Client)"] <-->|Encrypted signaling traffic with HMAC| WS["WebSocket Signaling Server"]
-    Receiver["Receiver (Client)"] <-->|Encrypted signaling traffic with HMAC| WS
+    Sender["Sender (Client)"] <-->|TLS transport with HMAC-authenticated signaling| WS["WebSocket Signaling Server"]
+    Receiver["Receiver (Client)"] <-->|TLS transport with HMAC-authenticated signaling| WS
     Sender <-->|Direct E2EE WebRTC DataChannel| Receiver
     Sender <-->|Relayed E2EE WebRTC via TURN| Coturn["Coturn TURN Server"]
     Receiver <-->|Relayed E2EE WebRTC via TURN| Coturn
 ```
 
 ## 2. Trust Boundaries and Attacker Assumptions
-### Security Assertions (Cryptographic Baseline):
+### Security Assertions (Cryptographic Baseline)
+
+The model assumes trusted software running on both endpoints and a trusted browser frontend origin or native update channel. A compromised origin or endpoint can expose keys or plaintext.
 1. **URL Hash Fragment**: The URL hash fragment (`#<secret>`) is strictly private to the client side. Web browsers never transmit the fragment identifier (anything after the `#`) to the host server in HTTP request headers. Consequently, the root pre-shared key (`PSK`) remains exclusive to the sender and the receiver who navigates to the full link.
 2. **Attacker Model (Adversarial Capabilities)**:
    - **Passive Network Eavesdropper**: Capable of capturing and inspecting network traffic routed between clients, the signaling relay, and the TURN server.
@@ -32,7 +34,7 @@ graph TD
   - Room identifiers (`room_uuid`) are generated as cryptographically strong UUID v4 strings, preventing enumeration and brute-force discovery.
   - Every signaling message is authenticated with an `HMAC-SHA-256` signature tag generated using the signaling MAC key `k_sig_mac`. This key is derived directly from the `PSK` (contained in the URL fragment):
     $$k_{sig\_mac} = \text{HKDF-Expand}(\text{HKDF-Extract}(\emptyset, PSK), \text{"signaling-mac"}, 32)$$
-  - Without knowledge of the URL's `PSK`, an adversary cannot generate a valid HMAC signature tag. The signaling server and the legitimate peers will instantly discard unauthenticated or improperly signed signaling messages.
+  - Without knowledge of the URL's `PSK`, an adversary cannot generate a valid HMAC signature tag. The receiving peer rejects messages with invalid authentication tags.
 
 ### 3.2. Tampering (Data Modification)
 * **Threat**: An active MitM agent or a compromised signaling server tampers with SDP parameters (e.g., swapping out public keys for X25519 or ML-KEM) to mount a key-exchange interception attack.
@@ -51,7 +53,7 @@ graph TD
 * **Mitigations**:
   - **Metadata Encryption (Manifest)**: The file roster, structural directories, file sizes, and MIME types are serialized into a `Manifest` structure and sealed using `AEAD_XChaCha20_Poly1305` under the key `k_manifest`, which is derived from the hybrid key exchange and `PSK`.
   - **Payload Encryption**: The file body is fragmented into segments and frames, which are then encrypted using a custom-framed `XChaCha20-Poly1305` stream cipher under the segment key `k_seg_base`.
-  - Eavesdroppers only observe high-entropy binary UDP packets crossing the WebRTC connection.
+  - Network observers and TURN can infer timing and approximate volume. The signaling service can read SDP and ICE candidates.
 
 ### 3.5. Denial of Service (Service Exhaustion)
 * **Threat**: An attacker attempts to crash the signaling relay or exhaust server memory by spawning infinite room directories, broadcasting huge payloads, or keeping thousands of dead connections alive.
@@ -65,8 +67,8 @@ graph TD
 * **Threat**: An unauthenticated user attempts to hijack administrative functions of the TURN infrastructure, or abuses the TURN server as an open relay proxy to scan internal target networks.
 * **Mitigations**:
   - **Dynamic Time-Locked TURN Credentials**: Clients request short-lived, transient TURN credentials from the Axum API endpoint `/api/turn-credentials?room_id=<uuid>`. Credentials are dynamically generated using the standard REST API TURN algorithm keyed with `TURN_SHARED_SECRET`.
-  - The generated TURN username encodes an absolute expiration timestamp (e.g., `timestamp:username`). The TURN server verifies the HMAC signature on the password and rejects authentications that have exceeded the validity window (2 hours). This halts replay vectors and unauthorized resource theft.
-  - TURN credential generation is restricted strictly to active signaling rooms. Requests without a valid `room_id` (400 Bad Request) or referencing dead/non-existent rooms (403 Forbidden) are instantly blocked.
+  - The TURN username encodes its expiration and an opaque room identifier. Coturn enforces allocation and bandwidth quotas. Issued credentials can be reused until they expire, so Coturn must also filter relay destinations.
+  - Production credential issuance requires a token sent privately to a live WebSocket in the requested room. Closing that socket revokes further issuance for its token. The backend separately limits TURN requests per client IP.
 
 ---
 
@@ -74,13 +76,13 @@ graph TD
 
 VoidDrop implements modern forward secrecy (Forward Secrecy) designed to protect data against retrospective decryption strategies ("store-now, decrypt-later") by quantum computers:
 1. **X25519**: A standard ECDH exchange over Montgomery curve 25519, establishing trusted classical security boundaries.
-2. **ML-KEM-768**: A post-quantum key encapsulation mechanism conforming to the FIPS 203 standard, providing robust protection against future quantum attacks.
+2. **Kyber768**: The current WASM build uses the Kyber768 implementation from pqc_kyber. FIPS 203 conformance is not claimed.
 
 ### Key Derivation Pipeline:
 ```text
 PSK (URL Hash) ──────────────────────┐
                                      ▼
-ML-KEM-768 Shared ──┐            ┌───────┐
+Kyber768 Shared ──┐            ┌───────┐
                     ├───► IKM ──►│ HKDF  │──► k_manifest (Manifest Encryption)
 X25519 Shared ──────┘            │Extract│──► k_seg_base (Segment Encryption)
                                  └───────┘
@@ -105,7 +107,7 @@ To avoid key-stream reuse vulnerabilities (a catastrophic failure mode for strea
 * Every plaintext data block is appended with a 1-byte message tag (`Tag`) prior to AEAD packaging.
 * Normal progressive frames are marked with `TAG_MESSAGE = 0x01`.
 * The final frame of the entire stream is explicitly marked with `TAG_FINAL = 0x02`.
-* Upon decryption, the receiver is **required** to verify that the last successfully decrypted frame carries `TAG_FINAL`. If the WebRTC connection drops or the stream terminates before receiving a frame with `TAG_FINAL`, the entire transfer is rejected, written segments are securely wiped from client storage, and the payload is flagged as untrusted. This neutralizes attacks where an adversary forces connection termination to make a receiver accept an incomplete or truncated file payload.
+* Upon decryption, the receiver is **required** to verify that the last successfully decrypted frame carries `TAG_FINAL`. If the WebRTC connection drops or the stream terminates before receiving a frame with `TAG_FINAL`, the transfer is marked failed and the active transactional writer is aborted. Fully written bundle files that were committed earlier can remain on disk. This neutralizes attacks where an adversary forces connection termination to make a receiver accept an incomplete or truncated file payload.
 
 ---
 
@@ -116,7 +118,7 @@ To avoid key-stream reuse vulnerabilities (a catastrophic failure mode for strea
 | **Signaling Relay (MitM)** | Intercept SDP/ICE payloads and inject fake public keys to decrypt P2P traffic. | **Low** (Cryptographically Protected) | `HMAC-SHA-256` signature validation on all signaling messages using a key tied directly to the URL `PSK`. |
 | **Signaling Relay (DDoS)** | Exhaust server memory by flooding WebSocket handshakes or hoarding dead rooms. | **Medium** | Instant Room Pruning + History Capping (100 messages) + 256KB WS frame limits + Token Bucket Rate Limiting. |
 | **TURN Infrastructure (Abuse)** | Leverage the TURN relay for anonymous port scanning or unauthorized traffic forwarding. | **High** | Transient REST API TURN credentials with strict time-to-live restrictions (2 hours) tied to active signaling rooms. |
-| **Network Eavesdropper (Future)** | Capture encrypted WebRTC payloads and decrypt them using quantum compute in the future. | **Medium** | Post-Quantum hybrid `ML-KEM-768` + `X25519` key exchange protocol. |
+| **Network Eavesdropper (Future)** | Capture encrypted WebRTC payloads and decrypt them using quantum compute in the future. | **Medium** | Post-Quantum hybrid `Kyber768` + `X25519` key exchange protocol. |
 | **Active Saboteur (Truncation)** | Artificially terminate WebRTC channels to trick receivers into executing an incomplete, truncated file. | **High** | Strict frame tag sequence validation requiring the explicit `TAG_FINAL (0x02)` marker in the closing frame. |
 
 ---

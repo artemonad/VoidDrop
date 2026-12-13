@@ -1,0 +1,10 @@
+[Unit]
+Description=Check GitHub for VoidDrop releases
+
+[Timer]
+OnBootSec=90s
+OnUnitInactiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

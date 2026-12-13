@@ -1,4 +1,5 @@
 <script lang="ts">
+    import ConnectingPeer from "./ConnectingPeer.svelte";
     import type { TransferState } from "$lib/transfer/transferState.svelte";
     import ManifestPreview from "./ManifestPreview.svelte";
     import TransferDashboard from "./TransferDashboard.svelte";
@@ -10,48 +11,16 @@
         s: TransferState;
     } = $props();
 
-    function fmt(bytes: number): string {
-        if (bytes < 1024) return `${bytes} B`;
-        if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
-        if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(2)} MB`;
-        return `${(bytes / 1073741824).toFixed(2)} GB`;
-    }
+
 
     let total = $derived(s.receiverFileTotalSize);
     let actualTransferred = $derived(Math.min(s.bytesTransferred, total));
-    let percent = $derived(total > 0 ? Math.min((actualTransferred / total) * 100, 100) : 0);
 </script>
 
 <div class="active-transfer-panel">
     {#if s.flowState === "HANDSHAKE"}
         <div class="status-box status-active">
-            <div class="connecting-loader">
-                <div class="radar-ping"></div>
-                <svg
-                    width="32"
-                    height="32"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="var(--purple)"
-                    stroke-width="2.5"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    class="connecting-icon animate-pulse"
-                >
-                    <circle cx="12" cy="12" r="2" />
-                    <path d="M16.24 7.76a6 6 0 0 1 0 8.49" />
-                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-                    <path d="M7.76 16.24a6 6 0 0 1 0-8.49" />
-                    <path d="M4.93 19.07a10 10 0 0 1 0-14.14" />
-                </svg>
-            </div>
-            <p class="status-title" style="margin-top: 1rem;">{i18n.t('connectingPeer')}</p>
-            <p class="status-desc text-muted">{i18n.t('establishingHandshake')}</p>
-            <button
-                class="btn btn-reset"
-                onclick={() => s.resetToHome()}
-                style="width: 100%; margin-top: 1.5rem;"
-            >{i18n.t('cancel')}</button>
+            <ConnectingPeer onCancel={() => s.resetToHome()} />
         </div>
 
     {:else if s.flowState === "MANIFEST"}
@@ -63,39 +32,37 @@
                 {i18n.t('receivingStream')}
             </p>
             
-            {#if total > 0}
-                <div class="progress-bar-container">
-                    <div class="progress-bar" style="width: {percent}%"></div>
-                </div>
-                <p class="progress-text">
-                    {fmt(actualTransferred)} / {fmt(total)}
-                    ({percent.toFixed(1)}%)
-                </p>
-            {/if}
+            <TransferDashboard {s} bytes={actualTransferred} {total} />
 
             <div class="current-transfer-info">
                 {#if s.receiverManifest}
                     {@const currentFile = s.receiverManifest.files[s.receiverFileIndex]}
                     {#if currentFile}
                         <p>
-                            Saving: <span style="font-family: monospace; word-break: break-all;">{currentFile.path}</span>
+                            {i18n.t('saving')} <span style="font-family: monospace; word-break: break-all;">{currentFile.path}</span>
                             <span style="color: var(--blue); font-weight: bold;"> &rarr; </span>
                             <span>
-                                {s.receiverSaveLocationName || 'none'}
+                                {s.receiverSaveLocationName || '—'}
                             </span>
                         </p>
-                        <p style="margin-top: 0.25rem;">File {s.receiverFileIndex + 1} of {s.receiverManifest.files.length}</p>
+                        <p style="margin-top: 0.25rem;">{i18n.t('fileOf', {index: s.receiverFileIndex+1, total: s.receiverManifest.files.length})}</p>
                     {/if}
                 {:else}
-                    <p>Processing payload stream in real-time...</p>
+                    <p>{i18n.t('processing')}</p>
                 {/if}
             </div>
 
-            <button
-                class="btn btn-reset"
-                onclick={() => s.resetToHome()}
-                style="width: 100%; margin-top: 1.5rem;"
-            >{i18n.t('cancelTransfer')}</button>
+            {#if s.committingOutput}
+                <p role="status">{i18n.t('finishing')}</p>
+            {:else}
+                <button class="btn btn-reset" onclick={() => {
+                        const saved = s.receiverSavedCount;
+                        const location = s.receiverSaveLocationName;
+                        s.resetToHome();
+                        if (saved) s.showToast(i18n.t('partial', {n: saved, path: location}));
+                    }}
+                    style="width: 100%; margin-top: 1.5rem;">{i18n.t('cancelTransfer')}</button>
+            {/if}
         </div>
 
     {:else if s.flowState === "DONE"}
@@ -103,7 +70,7 @@
             <p class="status-title" style="color: var(--color-success);">
                 {i18n.t('transferComplete')}
             </p>
-            <p class="status-desc text-muted">{i18n.t('allFilesVerified')}</p>
+            <p class="status-desc text-muted">{s.browserDownloadRequested ? i18n.t('browserDone') : i18n.t('allFilesVerified')}</p>
             <button
                 class="btn btn-reset"
                 onclick={() => s.resetToHome()}
@@ -115,6 +82,9 @@
         <div class="status-box status-error">
             <p class="status-title" style="color: var(--color-error);">{i18n.t('transferError')}</p>
             <p class="status-desc text-muted">{i18n.t('tunnelDisconnected')}</p>
+            {#if s.receiverSavedCount}
+                <p>{i18n.t('partialOf', {n: s.receiverSavedCount, total: s.receiverSelectedCount, path: s.receiverSaveLocationName})}</p>
+            {/if}
             <button
                 class="btn btn-reset"
                 onclick={() => s.resetToHome()}
@@ -124,16 +94,13 @@
     {/if}
 </div>
 
-{#if s.flowState === "STREAMING" || s.flowState === "HANDSHAKE" || s.flowState === "MANIFEST"}
-    <TransferDashboard {s} />
-{/if}
-
 <style>
     .active-transfer-panel {
+        min-width: 0;
         width: 100%;
     }
     .status-box {
-        padding: 2rem;
+        padding: clamp(.35rem, 2vw, 1.5rem);
         border-radius: 20px;
         background: var(--bg-color);
         box-shadow: var(--shadow-out);
@@ -156,65 +123,13 @@
     .text-muted {
         color: var(--text-secondary);
     }
-    .connecting-loader {
-        position: relative;
-        width: 64px;
-        height: 64px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-    }
-    .radar-ping {
-        position: absolute;
-        width: 100%;
-        height: 100%;
-        border-radius: 50%;
-        background: rgba(167, 139, 250, 0.15);
-        animation: ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;
-    }
-    @keyframes ping {
-        75%, 100% {
-            transform: scale(2);
-            opacity: 0;
-        }
-    }
-    .connecting-icon {
-        color: var(--purple);
-    }
-    .animate-pulse {
-        animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-    }
-    @keyframes pulse {
-        0%, 100% { opacity: 1; }
-        50% { opacity: .5; }
-    }
-    .progress-bar-container {
-        width: 100%;
-        height: 12px;
-        background: var(--bg-color);
-        box-shadow: var(--shadow-in);
-        border-radius: 6px;
-        overflow: hidden;
-        margin-bottom: 0.5rem;
-    }
-    .progress-bar {
-        height: 100%;
-        background: linear-gradient(90deg, var(--purple), var(--blue));
-        border-radius: 6px;
-    }
-    .progress-text {
-        font-size: 0.85rem;
-        font-weight: 600;
-        color: var(--text-secondary);
-        margin: 0 0 1.5rem;
-    }
     .current-transfer-info {
         background: var(--bg-color);
         box-shadow: var(--shadow-in);
         border-radius: 12px;
         padding: 1rem;
         width: 100%;
-        height: 90px;
+        max-height: 110px; overflow-wrap: anywhere;
         box-sizing: border-box;
         font-size: 0.85rem;
         color: var(--text-secondary);

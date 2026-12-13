@@ -1,16 +1,16 @@
 # Stage 1: Build dependencies
-FROM rust:1.85-slim AS planner
+FROM rust:1.89-slim-bookworm AS planner
 WORKDIR /app
 RUN cargo new --bin backend
 WORKDIR /app/backend
 COPY Cargo.toml Cargo.lock ./
-RUN cargo build --release
+RUN cargo build --locked --release
 RUN rm src/*.rs
 
 # Stage 2: Build application
 COPY src ./src
 # Touch main.rs to force rebuild with real source
-RUN touch src/main.rs && cargo build --release
+RUN touch src/main.rs && cargo build --locked --release
 
 # Stage 3: Runtime
 FROM debian:bookworm-slim

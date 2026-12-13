@@ -28,13 +28,13 @@ impl RngCore for OsRng {
 }
 
 #[wasm_bindgen]
-pub struct MLKemKeyPair {
+pub struct KyberKeyPair {
     ek: Vec<u8>,
     dk: Vec<u8>,
 }
 
 #[wasm_bindgen]
-impl MLKemKeyPair {
+impl KyberKeyPair {
     #[wasm_bindgen(getter)]
     pub fn public_key(&self) -> Vec<u8> {
         self.ek.clone()
@@ -47,13 +47,13 @@ impl MLKemKeyPair {
 }
 
 #[wasm_bindgen]
-pub struct MLKemCiphertext {
+pub struct KyberCiphertext {
     ciphertext: Vec<u8>,
     shared_secret: Vec<u8>,
 }
 
 #[wasm_bindgen]
-impl MLKemCiphertext {
+impl KyberCiphertext {
     #[wasm_bindgen(getter)]
     pub fn ciphertext(&self) -> Vec<u8> {
         self.ciphertext.clone()
@@ -66,18 +66,18 @@ impl MLKemCiphertext {
 }
 
 #[wasm_bindgen]
-pub fn ml_kem_768_generate_keypair() -> Result<MLKemKeyPair, JsValue> {
+pub fn kyber768_generate_keypair() -> Result<KyberKeyPair, JsValue> {
     let mut rng = OsRng;
     let keys = keypair(&mut rng).map_err(|_| JsValue::from_str("Keypair generation failed"))?;
     
-    Ok(MLKemKeyPair {
+    Ok(KyberKeyPair {
         ek: keys.public.into(),
         dk: keys.secret.into(),
     })
 }
 
 #[wasm_bindgen]
-pub fn ml_kem_768_encapsulate(ek_bytes: &[u8]) -> Result<MLKemCiphertext, JsValue> {
+pub fn kyber768_encapsulate(ek_bytes: &[u8]) -> Result<KyberCiphertext, JsValue> {
     if ek_bytes.len() != KYBER_PUBLICKEYBYTES {
         return Err(JsValue::from_str(&format!(
             "Invalid public key length. Expected {} bytes, got {}.",
@@ -88,14 +88,14 @@ pub fn ml_kem_768_encapsulate(ek_bytes: &[u8]) -> Result<MLKemCiphertext, JsValu
     let mut rng = OsRng;
     let res = encapsulate(ek_bytes, &mut rng).map_err(|_| JsValue::from_str("Encapsulation failed"))?;
     
-    Ok(MLKemCiphertext {
+    Ok(KyberCiphertext {
         ciphertext: res.0.into(),
         shared_secret: res.1.into(),
     })
 }
 
 #[wasm_bindgen]
-pub fn ml_kem_768_decapsulate(dk_bytes: &[u8], ct_bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+pub fn kyber768_decapsulate(dk_bytes: &[u8], ct_bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
     if dk_bytes.len() != KYBER_SECRETKEYBYTES {
         return Err(JsValue::from_str(&format!(
             "Invalid secret key length. Expected {} bytes, got {}.",
@@ -256,4 +256,20 @@ pub fn rust_decrypt_xchacha20poly1305(
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
     Ok(plaintext)
+}
+
+// Keep the previous JS entry points usable by clients with the older wrapper.
+#[wasm_bindgen]
+pub fn ml_kem_768_generate_keypair() -> Result<KyberKeyPair, JsValue> {
+    kyber768_generate_keypair()
+}
+
+#[wasm_bindgen]
+pub fn ml_kem_768_encapsulate(ek_bytes: &[u8]) -> Result<KyberCiphertext, JsValue> {
+    kyber768_encapsulate(ek_bytes)
+}
+
+#[wasm_bindgen]
+pub fn ml_kem_768_decapsulate(dk_bytes: &[u8], ct_bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    kyber768_decapsulate(dk_bytes, ct_bytes)
 }

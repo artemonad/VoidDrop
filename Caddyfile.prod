@@ -1,8 +1,15 @@
-# Frontend serving on port 8443 (fallback from Xray)
-voiddrop.ru:8443 {
+{
+    servers {
+        protocols h1 h2
+    }
+}
+
+# Direct public HTTPS. Leave UDP 443 available for other services.
+voiddrop.ru {
     root * /var/www/voiddrop/frontend
     try_files {path} {path}/ /index.html
     file_server
+    header /service-worker.js Cache-Control "no-cache"
 
     # Apply Strict Security Headers directly to static files
     header {
@@ -15,13 +22,19 @@ voiddrop.ru:8443 {
     }
 }
 
-# Backend API reverse proxy on port 8443 (fallback from Xray)
-api.voiddrop.ru:8443 {
+# Backend API reverse proxy.
+api.voiddrop.ru {
     @sensitive {
         path /metrics /health
     }
     respond @sensitive "Forbidden" 403
 
-    reverse_proxy localhost:3300
+    reverse_proxy 127.0.0.1:3300 {
+        # Never pass client-supplied forwarding headers through unchanged.
+        # The backend accepts them only from explicitly trusted proxy peers.
+        header_up -CF-Connecting-IP
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-VoidDrop-Turn-Proxy {env.TURN_PROXY_TOKEN}
+    }
 }
-

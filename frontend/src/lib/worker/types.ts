@@ -18,19 +18,19 @@ export type WorkerMessageType =
     | 'RESULT_STREAM_DONE'
     | 'WASM_LOADED'
     | 'ERROR'
-    | 'PROGRESS'
-    | 'RESET_ENCRYPT_COUNTER'
-    | 'RESET_DECRYPT_COUNTER'
-    | 'RESULT_RESET_COUNTER'
+    | 'SET_SESSION_KEYS'
     | 'CLEANUP_SESSION'
     | 'RESULT_CLEANUP';
 
 export interface CryptoWorkerMessage {
-    id: string;
+    id?: string;
     type: WorkerMessageType;
     sessionId?: string;
     payload?: any;
     isFinal?: boolean;
+    seq?: number;
+    generation?: number;
+    fatal?: boolean;
 }
 
 // Payloads

@@ -23,7 +23,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Install Rust Stable
         uses: dtolnay/rust-toolchain@stable
@@ -42,8 +42,28 @@ jobs:
         shell: bash
         run: |
           cd frontend
-          npm install
+          npm ci
           cd ..
+
+      - name: Check backend and native code
+        run: |
+          cargo test --locked --manifest-path backend/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path frontend/src-tauri/Cargo.toml
+
+      - name: Check frontend and transfer behavior
+        working-directory: frontend
+        shell: pwsh
+        run: |
+          npm run check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npx vitest run
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npx playwright install chromium
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:VOIDDROP_SMOKE_LOCAL = '1'
+          $env:VOIDDROP_SMOKE_OFFLINE_DIR = [System.IO.Directory]::CreateTempSubdirectory('voiddrop-ci-').FullName
+          npm run test:smoke
 
       - name: Build Frontend and Compile Tauri
         uses: tauri-apps/tauri-action@v0

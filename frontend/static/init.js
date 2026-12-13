@@ -1,4 +1,8 @@
 (function() {
+    try {
+        document.documentElement.classList.toggle('light', localStorage.getItem('theme') === 'light');
+    } catch { /* The theme toggle still works when storage is disabled. */ }
+    if (!('__TAURI_INTERNALS__' in window)) return;
     // Hook Object.getOwnPropertyDescriptor to prevent Svelte 5 hydration / DOM getter crashes
     var originalGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
     var nodeFirstChildDesc = originalGetOwnPropertyDescriptor(Node.prototype, 'firstChild');
@@ -7,29 +11,24 @@
     var nativeNextSiblingGet = nodeNextSiblingDesc ? nodeNextSiblingDesc.get : null;
 
     Object.getOwnPropertyDescriptor = function(obj, prop) {
-        try {
-            var desc = originalGetOwnPropertyDescriptor.apply(this, arguments);
-            if (obj === Node.prototype && (prop === 'firstChild' || prop === 'nextSibling')) {
-                var nativeGet = prop === 'firstChild' ? nativeFirstChildGet : nativeNextSiblingGet;
-                if (nativeGet && (!desc || typeof desc.get !== 'function')) {
-                    return {
-                        get: function() {
-                            return nativeGet.call(this);
-                        },
-                        set: desc ? desc.set : undefined,
-                        enumerable: desc ? desc.enumerable : true,
-                        configurable: desc ? desc.configurable : true
-                    };
-                }
+        var desc = originalGetOwnPropertyDescriptor.apply(this, arguments);
+        if (obj === Node.prototype && (prop === 'firstChild' || prop === 'nextSibling')) {
+            var nativeGet = prop === 'firstChild' ? nativeFirstChildGet : nativeNextSiblingGet;
+            if (nativeGet && (!desc || typeof desc.get !== 'function')) {
+                return {
+                    get: function() {
+                        return nativeGet.call(this);
+                    },
+                    set: desc ? desc.set : undefined,
+                    enumerable: desc ? desc.enumerable : true,
+                    configurable: desc ? desc.configurable : true
+                };
             }
-            return desc;
-        } catch (e) {
-            return originalGetOwnPropertyDescriptor.apply(this, arguments);
         }
+        return desc;
     };
 
     var originalFetch = window.fetch;
-    window.__nativeFetch = originalFetch;
     var sveltekitFetch = null;
     
     Object.defineProperty(window, 'fetch', {

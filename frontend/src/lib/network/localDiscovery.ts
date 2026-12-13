@@ -21,6 +21,14 @@ export type ConnectionApprovedCallback = (sender_uuid: string, encrypted_payload
 class LocalDiscoveryEngine {
     private isRunning = false;
     private unlisteners: (() => void)[] = [];
+    private generation = 0;
+    private lifecycle: Promise<void> = Promise.resolve();
+
+    private enqueue(operation: () => Promise<void>): Promise<void> {
+        const result = this.lifecycle.then(operation);
+        this.lifecycle = result.catch(() => {});
+        return result;
+    }
 
     public async start(
         onPeersDiscovered: PeerDiscoveryCallback,
@@ -29,45 +37,79 @@ class LocalDiscoveryEngine {
     ) {
         if (!isTauri()) return;
         if (this.isRunning) return;
+        const generation = ++this.generation;
 
-        try {
-            const { invoke } = await import('@tauri-apps/api/core');
-            const { listen } = await import('@tauri-apps/api/event');
+        return this.enqueue(async () => {
+            if (generation !== this.generation || this.isRunning) return;
+            const pendingUnlisteners: (() => void)[] = [];
+            let backendStarted = false;
+            try {
+                const { invoke } = await import('@tauri-apps/api/core');
+                const { listen } = await import('@tauri-apps/api/event');
 
-            // Start UDP socket & listener threads
-            await invoke('tauri_start_discovery');
-            this.isRunning = true;
+                // Register listeners before the native threads can emit their first event.
+                pendingUnlisteners.push(await listen<DiscoveredPeer[]>(
+                    'tauri_local_peer_discovered',
+                    (event) => {
+                        if (generation === this.generation) onPeersDiscovered(event.payload);
+                    },
+                ));
 
-            // Peer discovered event
-            const unlistenPeers = await listen<DiscoveredPeer[]>('tauri_local_peer_discovered', (event) => {
-                onPeersDiscovered(event.payload);
-            });
-            this.unlisteners.push(unlistenPeers);
+                if (onConnectionRequest) {
+                    pendingUnlisteners.push(await listen<any>(
+                        'tauri_connection_request_received',
+                        (event) => {
+                            if (generation !== this.generation) return;
+                            onConnectionRequest({
+                                receiver_uuid: event.payload.receiver_uuid,
+                                device_name: event.payload.device_name,
+                                kyber_pk: event.payload.kyber_pk,
+                                ip: event.payload.ip,
+                                port: event.payload.port,
+                            });
+                        },
+                    ));
+                }
 
-            // Connection request event
-            if (onConnectionRequest) {
-                const unlistenRequest = await listen<any>('tauri_connection_request_received', (event) => {
-                    onConnectionRequest({
-                        receiver_uuid: event.payload.receiver_uuid,
-                        device_name: event.payload.device_name,
-                        kyber_pk: event.payload.kyber_pk,
-                        ip: event.payload.ip,
-                        port: event.payload.port,
-                    });
-                });
-                this.unlisteners.push(unlistenRequest);
+                if (onConnectionApproved) {
+                    pendingUnlisteners.push(await listen<any>(
+                        'tauri_connection_approved_received',
+                        (event) => {
+                            if (generation === this.generation) {
+                                onConnectionApproved(
+                                    event.payload.sender_uuid,
+                                    event.payload.encrypted_payload,
+                                );
+                            }
+                        },
+                    ));
+                }
+
+                if (generation !== this.generation) return;
+                await invoke('tauri_start_discovery');
+                backendStarted = true;
+                if (generation !== this.generation) {
+                    await invoke('tauri_stop_discovery').catch(() => {});
+                    return;
+                }
+
+                this.unlisteners = pendingUnlisteners.splice(0);
+                this.isRunning = true;
+            } catch (err) {
+                if (backendStarted) {
+                    const { invoke } = await import('@tauri-apps/api/core');
+                    await invoke('tauri_stop_discovery').catch(() => {});
+                }
+                console.error("Failed to start Local Discovery Engine:", err);
+            } finally {
+                for (const unlisten of pendingUnlisteners) {
+                    try { unlisten(); } catch {}
+                }
+                if (generation !== this.generation) {
+                    this.isRunning = false;
+                }
             }
-
-            // Connection approved event
-            if (onConnectionApproved) {
-                const unlistenApproved = await listen<any>('tauri_connection_approved_received', (event) => {
-                    onConnectionApproved(event.payload.sender_uuid, event.payload.encrypted_payload);
-                });
-                this.unlisteners.push(unlistenApproved);
-            }
-        } catch (err) {
-            console.error("Failed to start Local Discovery Engine:", err);
-        }
+        });
     }
 
     public async broadcastRoomShare(roomHash: string, deviceName: string) {
@@ -114,20 +156,21 @@ class LocalDiscoveryEngine {
     }
 
     public async stop() {
-        for (const unlisten of this.unlisteners) {
-            unlisten();
-        }
-        this.unlisteners = [];
+        ++this.generation;
         this.isRunning = false;
-
-        if (isTauri()) {
-            try {
-                const { invoke } = await import('@tauri-apps/api/core');
-                await invoke('tauri_stop_discovery');
-            } catch (err) {
-                console.error("Failed to stop Local Discovery Engine backend:", err);
+        return this.enqueue(async () => {
+            for (const unlisten of this.unlisteners.splice(0)) {
+                try { unlisten(); } catch {}
             }
-        }
+            if (isTauri()) {
+                try {
+                    const { invoke } = await import('@tauri-apps/api/core');
+                    await invoke('tauri_stop_discovery');
+                } catch (err) {
+                    console.error("Failed to stop Local Discovery Engine backend:", err);
+                }
+            }
+        });
     }
 }
 

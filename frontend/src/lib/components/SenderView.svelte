@@ -1,4 +1,7 @@
 <script lang="ts">
+    import { initWebRTC, setupWebRTC } from "$lib/transfer";
+    import { env } from "$env/dynamic/public";
+    import ConnectingPeer from "./ConnectingPeer.svelte";
     import type { TransferState } from "$lib/transfer/transferState.svelte";
     import QrCode from "./QrCode.svelte";
     import TransferDashboard from "./TransferDashboard.svelte";
@@ -10,21 +13,16 @@
         s: TransferState;
     } = $props();
 
-    function fmt(bytes: number): string {
-        if (bytes < 1024) return `${bytes} B`;
-        if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
-        if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(2)} MB`;
-        return `${(bytes / 1073741824).toFixed(2)} GB`;
-    }
+
 
     let total = $derived(s.totalSelectionSize);
-    let actualTransferred = $derived(
-        s.useReceiverProgress ? s.receiverReportedProgress : Math.min(Math.max(0, s.bytesTransferred - s.senderBuffered), total)
-    );
-    let percent = $derived(total > 0 ? Math.min((actualTransferred / total) * 100, 100) : 0);
+    let actualTransferred = $derived(Math.min(s.receiverReportedProgress, total));
 </script>
 
 <div class="active-transfer-panel">
+    {#if s.flowState === 'HANDSHAKE' || s.flowState === 'MANIFEST' || s.flowState === 'STREAMING'}
+        <p class="stay">{i18n.t('stay')}</p>
+    {/if}
     {#if s.flowState === "HANDSHAKE"}
         {#if s.p2pLink}
             <div class="status-box status-waiting">
@@ -33,7 +31,7 @@
                 <div class="input-group" style="box-shadow: var(--shadow-in); border-radius: 16px; margin-bottom: 1.5rem;">
                     <input
                         type="text"
-                        class="link-display"
+                        class="link-display" aria-label={i18n.t('link')}
                         readonly
                         value={s.p2pLink}
                         style="font-family: monospace; font-size: 0.8rem;"
@@ -48,7 +46,7 @@
                             s.showToast(i18n.t('toastCopyFailed'));
                         }
                     }}>
-                        Copy
+                        {i18n.t('copy')}
                     </button>
                 </div>
                 <QrCode text={s.p2pLink} />
@@ -60,40 +58,14 @@
             </div>
         {:else}
             <div class="status-box status-active">
-                <div class="connecting-loader">
-                    <div class="radar-ping"></div>
-                    <svg
-                        width="32"
-                        height="32"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="var(--purple)"
-                        stroke-width="2.5"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        class="connecting-icon animate-pulse"
-                    >
-                        <circle cx="12" cy="12" r="2" />
-                        <path d="M16.24 7.76a6 6 0 0 1 0 8.49" />
-                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-                        <path d="M7.76 16.24a6 6 0 0 1 0-8.49" />
-                        <path d="M4.93 19.07a10 10 0 0 1 0-14.14" />
-                    </svg>
-                </div>
-                <p class="status-title" style="margin-top: 1rem;">{i18n.t('connectingPeer')}</p>
-                <p class="status-desc text-muted">{i18n.t('establishingHandshake')}</p>
-                <button
-                    class="btn btn-reset"
-                    onclick={() => s.resetToHome()}
-                    style="width: 100%; margin-top: 1.5rem;"
-                >{i18n.t('cancel')}</button>
+                <ConnectingPeer onCancel={() => s.resetToHome()} />
             </div>
         {/if}
 
     {:else if s.flowState === "MANIFEST"}
         <div class="status-box status-active">
             <p class="status-title">{i18n.t('peerConnected')}</p>
-            <p class="status-desc text-muted">{i18n.t('sendingManifest')}</p>
+            <p class="status-desc text-muted">{i18n.t('waitingChoice')}</p>
             <button
                 class="btn btn-reset"
                 onclick={() => s.resetToHome()}
@@ -107,25 +79,19 @@
                 {i18n.t('streamingSecurely')}
             </p>
             
-            {#if total > 0}
-                <div class="progress-bar-container">
-                    <div class="progress-bar" style="width: {percent}%"></div>
-                </div>
-                <p class="progress-text">
-                    {fmt(actualTransferred)} / {fmt(total)}
-                    ({percent.toFixed(1)}%)
-                </p>
-            {/if}
+            <TransferDashboard {s} bytes={actualTransferred} {total} />
 
             <div class="current-transfer-info">
-                <p>Uploading payload in real-time...</p>
+                <p>{i18n.t('confirmed')}</p>
             </div>
 
-            <button
-                class="btn btn-reset"
-                onclick={() => s.resetToHome()}
-                style="width: 100%; margin-top: 1.5rem;"
-            >{i18n.t('cancelTransfer')}</button>
+            {#if s.senderFinalSent}
+                <p role="status">{i18n.t('waitingAck')}</p>
+                <button class="btn btn-reset" onclick={() => s.resetToHome()}>{i18n.t('stopWaiting')}</button>
+            {:else}
+                <button class="btn btn-reset" onclick={() => s.resetToHome()}
+                    style="width: 100%; margin-top: 1.5rem;">{i18n.t('cancelTransfer')}</button>
+            {/if}
         </div>
 
     {:else if s.flowState === "DONE"}
@@ -133,7 +99,7 @@
             <p class="status-title" style="color: var(--color-success);">
                 {i18n.t('transferComplete')}
             </p>
-            <p class="status-desc text-muted">{i18n.t('allFilesVerified')}</p>
+            <p class="status-desc text-muted">{s.browserDownloadRequested ? i18n.t('browserDone') : i18n.t('allFilesVerified')}</p>
             <button
                 class="btn btn-reset"
                 onclick={() => s.resetToHome()}
@@ -144,7 +110,33 @@
     {:else if s.flowState === "ERROR"}
         <div class="status-box status-error">
             <p class="status-title" style="color: var(--color-error);">{i18n.t('transferError')}</p>
-            <p class="status-desc text-muted">{i18n.t('tunnelDisconnected')}</p>
+            {#if s.sourceError}
+                <p class="status-desc text-muted" style="overflow-wrap:anywhere">
+                    {i18n.t('readError', {name: s.sourceError})}
+                </p>
+                <button class="btn btn-reset" onclick={() => {
+                    const otherFiles = s.selectedFiles.filter(item => item.path !== s.sourceError);
+                    s.resetToHome();
+                    s.selectedFiles = otherFiles;
+                    s.totalSelectionSize = otherFiles.reduce((sum, item) => sum + item.file.size, 0);
+                    if (otherFiles.length) s.peerRole = "sender";
+                    s.showToast(i18n.t('readd'));
+                }}>{i18n.t('review')}</button>
+            {:else}
+                <p class="status-desc text-muted">{s.senderFinalSent
+                    ? i18n.t('noAck')
+                    : i18n.t('tunnelDisconnected')}</p>
+            {/if}
+            {#if !s.sourceError && s.selectedFiles.length && s.isWorkerReady}
+                <button class="btn btn-reset" onclick={() => {
+                    const files = s.selectedFiles;
+                    s.resetToHome();
+                    s.selectedFiles = files;
+                    s.totalSelectionSize = files.reduce((sum, item) => sum + item.file.size, 0);
+                    s.peerRole = "sender";
+                    initWebRTC(s, id => setupWebRTC(s, id, env.PUBLIC_API_BASE || "https://api.voiddrop.ru"));
+                }}>{i18n.t('newLink')}</button>
+            {/if}
             <button
                 class="btn btn-reset"
                 onclick={() => s.resetToHome()}
@@ -154,16 +146,15 @@
     {/if}
 </div>
 
-{#if s.flowState === "STREAMING" || s.flowState === "HANDSHAKE" || s.flowState === "MANIFEST"}
-    <TransferDashboard {s} />
-{/if}
-
 <style>
+    .stay { color: var(--text-primary); background: color-mix(in srgb, var(--purple) 12%, transparent);
+        border-left: 3px solid var(--purple); border-radius: 10px; padding: .8rem 1rem; margin-bottom: 1rem; font-size: .94rem; font-weight: 500; }
     .active-transfer-panel {
+        min-width: 0;
         width: 100%;
     }
     .status-box {
-        padding: 2rem;
+        padding: clamp(.35rem, 2vw, 1.5rem);
         border-radius: 20px;
         background: var(--bg-color);
         box-shadow: var(--shadow-out);
@@ -197,6 +188,7 @@
         box-sizing: border-box;
     }
     .link-display {
+        min-width: 0;
         flex: 1;
         background: transparent;
         border: none;
@@ -205,6 +197,7 @@
         padding: 0.5rem;
     }
     .btn-open {
+        min-height: 44px;
         padding: 0.5rem 1rem;
         background: var(--bg-color);
         box-shadow: var(--shadow-out);
@@ -220,65 +213,13 @@
     .btn-open:active {
         box-shadow: var(--shadow-in);
     }
-    .connecting-loader {
-        position: relative;
-        width: 64px;
-        height: 64px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-    }
-    .radar-ping {
-        position: absolute;
-        width: 100%;
-        height: 100%;
-        border-radius: 50%;
-        background: rgba(167, 139, 250, 0.15);
-        animation: ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;
-    }
-    @keyframes ping {
-        75%, 100% {
-            transform: scale(2);
-            opacity: 0;
-        }
-    }
-    .connecting-icon {
-        color: var(--purple);
-    }
-    .animate-pulse {
-        animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-    }
-    @keyframes pulse {
-        0%, 100% { opacity: 1; }
-        50% { opacity: .5; }
-    }
-    .progress-bar-container {
-        width: 100%;
-        height: 12px;
-        background: var(--bg-color);
-        box-shadow: var(--shadow-in);
-        border-radius: 6px;
-        overflow: hidden;
-        margin-bottom: 0.5rem;
-    }
-    .progress-bar {
-        height: 100%;
-        background: linear-gradient(90deg, var(--purple), var(--blue));
-        border-radius: 6px;
-    }
-    .progress-text {
-        font-size: 0.85rem;
-        font-weight: 600;
-        color: var(--text-secondary);
-        margin: 0 0 1.5rem;
-    }
     .current-transfer-info {
         background: var(--bg-color);
         box-shadow: var(--shadow-in);
         border-radius: 12px;
         padding: 1rem;
         width: 100%;
-        height: 90px;
+        max-height: 110px; overflow-wrap: anywhere;
         box-sizing: border-box;
         font-size: 0.85rem;
         color: var(--text-secondary);

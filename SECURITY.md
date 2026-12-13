@@ -11,7 +11,9 @@ We actively maintain and support the latest release of VoidDrop. We highly recom
 
 ## Our Commitment to Privacy & Security
 
-VoidDrop is built on the principle of absolute, zero-knowledge privacy. Plaintext file contents, metadata, and encryption keys never touch any server. All cryptographic operations (ML-KEM, XChaCha20-Poly1305) run strictly on the client side inside the browser sandbox or native Tauri application.
+VoidDrop encrypts file contents and manifests on the client. The signaling service can read the authenticated SDP and ICE payloads and observe the IP addresses of connecting clients. A TURN relay can observe traffic volume, timing, and encrypted packets.
+
+Browser users trust the code delivered by the VoidDrop frontend origin. Desktop users trust the app and its update channel. A compromised client or software distribution origin can expose files and credentials.
 
 Because of this architectural design, any potential security vulnerability is treated with the highest priority.
 

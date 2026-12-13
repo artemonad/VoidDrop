@@ -1,18 +1,26 @@
 use axum::{
     extract::{Query, State},
-    http::StatusCode,
-    response::IntoResponse,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use hmac::{Hmac, Mac};
-use sha1::Sha1;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use sha1::Sha1;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use crate::AppState;
+
+use crate::{AppState, Room};
 
 type HmacSha1 = Hmac<Sha1>;
+const DEFAULT_TURN_TTL_SECONDS: u64 = 3_600;
+const MIN_TURN_TTL_SECONDS: u64 = 300;
+const MAX_TURN_TTL_SECONDS: u64 = 86_400;
+const CREDENTIAL_BUCKET_SECONDS: u64 = 300;
 
 #[derive(Serialize)]
 pub struct TurnCredentialsResponse {
@@ -22,129 +30,197 @@ pub struct TurnCredentialsResponse {
     pub ttl: u64,
 }
 
-// We use crate::ErrorRes instead of a local ErrorResponse struct to avoid duplication
-
 #[derive(Deserialize)]
 pub struct TurnQuery {
     room_id: Option<String>,
 }
 
+pub(super) struct TurnSession<'a> {
+    room: &'a Room,
+    pub(super) id: uuid::Uuid,
+}
+
+impl<'a> TurnSession<'a> {
+    pub(super) fn new(room: &'a Room) -> Self {
+        let id = uuid::Uuid::new_v4();
+        room.turn_sessions.insert(id);
+        Self { room, id }
+    }
+}
+
+impl Drop for TurnSession<'_> {
+    fn drop(&mut self) {
+        self.room.turn_sessions.remove(&self.id);
+    }
+}
+
+fn no_store<T: IntoResponse>(response: T) -> Response {
+    let mut response = response.into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store, max-age=0"),
+    );
+    response
+        .headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    response
+        .headers_mut()
+        .insert(header::EXPIRES, HeaderValue::from_static("0"));
+    response
+}
+
+fn error_response(status: StatusCode, message: &str) -> Response {
+    no_store((
+        status,
+        Json(crate::ErrorRes {
+            error: message.to_string(),
+        }),
+    ))
+}
+
+pub(crate) fn configured_ttl() -> u64 {
+    std::env::var("TURN_CREDENTIAL_TTL_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_TURN_TTL_SECONDS)
+        .clamp(MIN_TURN_TTL_SECONDS, MAX_TURN_TTL_SECONDS)
+}
+
+pub(crate) fn valid_proxy_token(token: &str) -> bool {
+    token.len() >= 32 && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
 pub async fn turn_credentials_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(query): Query<TurnQuery>,
-) -> impl IntoResponse {
-    let room_id = match query.room_id {
-        Some(id) if !id.trim().is_empty() => id,
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(crate::ErrorRes {
-                    error: "Missing or invalid 'room_id' parameter".to_string(),
-                }),
-            )
-                .into_response();
+) -> Response {
+    let turn_session_id = if let Some(token) = &state.turn_proxy_token {
+        let authenticated = valid_proxy_token(token)
+            && headers
+                .get("x-voiddrop-turn-proxy")
+                .is_some_and(|proof| proof.as_bytes() == token.as_bytes());
+        if !authenticated {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "TURN ingress authentication is required",
+            );
         }
+        let session_id = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|header| header.strip_prefix("Bearer "))
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        let Some(session_id) = session_id else {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "TURN requires a signaling session",
+            );
+        };
+        Some(session_id)
+    } else {
+        None
     };
-
-    // Check if the room exists and has at least one active connection
-    let room_valid = match state.rooms.get(&room_id) {
-        Some(room) => {
-            let conn_count = room.tx.receiver_count();
-            conn_count > 0
-        }
-        None => false,
-    };
-
-    if !room_valid {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(crate::ErrorRes {
-                error: "Access denied: TURN credentials are only available to active room participants".to_string(),
-            }),
-        )
-            .into_response();
+    if !crate::request_origin_allowed(&headers, &state.origins) {
+        return error_response(StatusCode::FORBIDDEN, "Origin is not allowed");
     }
 
-    let secret = match &state.turn_shared_secret {
-        Some(val) => val,
+    let room_id = match query
+        .room_id
+        .as_deref()
+        .and_then(crate::canonical_v4_room_id)
+    {
+        Some(room_id) => room_id,
         None => {
-            tracing::warn!("TURN_SHARED_SECRET is not configured on the backend.");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(crate::ErrorRes {
-                    error: "TURN server shared secret not configured".to_string(),
-                }),
-            )
-                .into_response();
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "Missing or invalid 'room_id' parameter",
+            );
         }
     };
 
-    let server_url = match &state.turn_server_url {
-        Some(val) => val,
-        None => {
-            tracing::warn!("TURN_SERVER_URL is not configured on the backend.");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(crate::ErrorRes {
-                    error: "TURN server URL not configured".to_string(),
-                }),
-            )
-                .into_response();
-        }
+    let room_valid = state.rooms.get(&room_id).is_some_and(|room| {
+        room.tx.receiver_count() > 0
+            && turn_session_id.is_none_or(|id| room.turn_sessions.contains(&id))
+    });
+    if !room_valid {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "Access denied: TURN credentials require an active room",
+        );
+    }
+
+    let Some(secret) = state.turn_shared_secret.as_deref() else {
+        tracing::warn!("TURN_SHARED_SECRET is not configured on the backend");
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "TURN credentials are unavailable",
+        );
+    };
+    let Some(server_url) = state.turn_server_url.as_deref() else {
+        tracing::warn!("TURN_SERVER_URL is not configured on the backend");
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "TURN credentials are unavailable",
+        );
     };
 
-    // TTL = 15 minutes (900 seconds) - maximum safety against token reuse
-    let ttl = 900;
-
+    let configured_ttl = state.turn_ttl;
     let now_secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_secs(),
+        Ok(duration) => duration.as_secs(),
         Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(crate::ErrorRes {
-                    error: "System time error".to_string(),
-                }),
-            )
-                .into_response();
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "System time error");
         }
     };
+    // Quantizing expiry makes repeated requests for one room share a Coturn
+    // username, so Coturn's per-user allocation quota remains effective.
+    let expiry_steps = configured_ttl.div_ceil(CREDENTIAL_BUCKET_SECONDS) + 1;
+    let expiration = (now_secs / CREDENTIAL_BUCKET_SECONDS)
+        .checked_add(expiry_steps)
+        .and_then(|bucket| bucket.checked_mul(CREDENTIAL_BUCKET_SECONDS));
+    let Some(expiration) = expiration else {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "System time error");
+    };
+    let ttl = expiration.saturating_sub(now_secs);
 
-    let expiration = now_secs + ttl;
-    // Format username: "timestamp:arbitrary_username"
-    // Using super-abstract username 'anon' for maximal privacy and to hide application name in TURN logs.
-    let username = format!("{}:anon", expiration);
+    // Use a keyed opaque room alias: it binds Coturn quotas to a room without
+    // writing the link's room capability into Coturn logs.
+    let mut alias_mac = match HmacSha1::new_from_slice(secret.as_bytes()) {
+        Ok(mac) => mac,
+        Err(_) => {
+            tracing::error!("Failed to initialize TURN room alias HMAC");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "TURN credential generation failed",
+            );
+        }
+    };
+    alias_mac.update(b"voiddrop-turn-room\0");
+    alias_mac.update(room_id.as_bytes());
+    let alias_bytes = alias_mac.finalize().into_bytes();
+    let room_alias = URL_SAFE_NO_PAD.encode(&alias_bytes[..12]);
+    let username = format!("{expiration}:{room_alias}");
 
-    // Compute HMAC-SHA1 signature using the static shared secret
     let mut mac = match HmacSha1::new_from_slice(secret.as_bytes()) {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::error!("Failed to initialize HMAC-SHA1: {:?}", e);
-            return (
+        Ok(mac) => mac,
+        Err(_) => {
+            tracing::error!("Failed to initialize TURN credential HMAC");
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(crate::ErrorRes {
-                    error: "HMAC initialization failed".to_string(),
-                }),
-            )
-                .into_response();
+                "TURN credential generation failed",
+            );
         }
     };
-
     mac.update(username.as_bytes());
-    let result = mac.finalize();
-    let code_bytes = result.into_bytes();
+    let credential = STANDARD.encode(mac.finalize().into_bytes());
 
-    // Encode to Base64
-    let credential = STANDARD.encode(code_bytes);
+    let urls = turn_urls(server_url);
 
-    // Prepare both UDP and TCP fallback urls
-    let urls = vec![
-        format!("{}", server_url),
-        format!("{}?transport=tcp", server_url),
-    ];
+    state
+        .turn_requests
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    state.turn_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-    (
+    no_store((
         StatusCode::OK,
         Json(TurnCredentialsResponse {
             urls,
@@ -152,6 +228,37 @@ pub async fn turn_credentials_handler(
             credential,
             ttl,
         }),
-    )
-        .into_response()
+    ))
+}
+
+fn turn_urls(server_url: &str) -> Vec<String> {
+    let authority = server_url
+        .split_once('?')
+        .map_or(server_url, |(authority, _)| authority);
+    let tcp = format!("{authority}?transport=tcp");
+    if authority.starts_with("turns:") {
+        vec![tcp]
+    } else {
+        vec![format!("{authority}?transport=udp"), tcp]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turn_urls;
+
+    #[test]
+    fn builds_distinct_transport_urls() {
+        assert_eq!(
+            turn_urls("turn:example.test:3478?transport=udp"),
+            [
+                "turn:example.test:3478?transport=udp",
+                "turn:example.test:3478?transport=tcp"
+            ]
+        );
+        assert_eq!(
+            turn_urls("turns:example.test:5349?transport=tcp"),
+            ["turns:example.test:5349?transport=tcp"]
+        );
+    }
 }

@@ -19,9 +19,10 @@ vi.mock('@tauri-apps/api/event', () => ({
 }));
 
 describe('LocalDiscoveryEngine - Frontend Wrapper', () => {
-    beforeEach(() => {
+    beforeEach(async () => {
+        mockInvoke.mockResolvedValue('OK');
+        await localDiscovery.stop();
         vi.clearAllMocks();
-        localDiscovery.stop();
     });
 
     it('should invoke tauri_start_discovery and set up listeners when starting', async () => {
@@ -138,8 +139,51 @@ describe('LocalDiscoveryEngine - Frontend Wrapper', () => {
         mockListen.mockResolvedValue(mockUnlisten);
 
         await localDiscovery.start(vi.fn());
-        localDiscovery.stop();
+        await localDiscovery.stop();
 
         expect(mockUnlisten).toHaveBeenCalled();
+    });
+
+    it('queues a new subscription when start immediately follows stop', async () => {
+        mockListen.mockResolvedValue(vi.fn());
+        const first = vi.fn(), second = vi.fn();
+        await localDiscovery.start(first);
+        const stopping = localDiscovery.stop();
+        await Promise.all([stopping, localDiscovery.start(second)]);
+        expect(mockInvoke.mock.calls.map(call => call[0])).toEqual([
+            'tauri_start_discovery', 'tauri_stop_discovery', 'tauri_start_discovery',
+        ]);
+        mockListen.mock.calls[0][1]({ payload: [] });
+        mockListen.mock.calls[1][1]({ payload: [] });
+        expect(first).not.toHaveBeenCalled();
+        expect(second).toHaveBeenCalledOnce();
+    });
+
+    it('registers listeners before starting the native discovery threads', async () => {
+        const order: string[] = [];
+        mockListen.mockImplementation(async () => {
+            order.push('listen');
+            return vi.fn();
+        });
+        mockInvoke.mockImplementation(async (command: string) => {
+            if (command === 'tauri_start_discovery') order.push('start');
+            return 'OK';
+        });
+
+        await localDiscovery.start(vi.fn());
+
+        expect(order).toEqual(['listen', 'start']);
+    });
+
+    it('rolls back listeners when startup fails partway through', async () => {
+        const firstUnlisten = vi.fn();
+        mockListen
+            .mockResolvedValueOnce(firstUnlisten)
+            .mockRejectedValueOnce(new Error('listener registration failed'));
+
+        await localDiscovery.start(vi.fn(), vi.fn());
+
+        expect(firstUnlisten).toHaveBeenCalledOnce();
+        expect(mockInvoke).not.toHaveBeenCalledWith('tauri_start_discovery', undefined);
     });
 });

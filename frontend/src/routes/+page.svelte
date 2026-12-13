@@ -1,8 +1,14 @@
 <script lang="ts">
+    import { formatBytes } from "$lib/formatBytes";
     import { onMount } from "svelte";
+    import { encode } from "cbor-x";
+    import { holdScreenAwake } from "$lib/transfer/wakeLock";
     import { env } from "$env/dynamic/public";
     import {
         buildFileTree,
+        buildManifest,
+        estimateManifestSize,
+        MAX_MANIFEST_BYTES,
         traverseDropEntry,
         type FileWithMeta,
     } from "$lib/fileTree";
@@ -14,55 +20,30 @@
         initWebRTC,
     } from "$lib/transfer";
     import { handlePasteLink as pasteLinkHelper } from "$lib/transfer/linkHandler";
+    import { MAX_MANIFEST_FILES, PortableFilePaths, validateManifestPath } from "$lib/transfer/manifestValidation";
     import { isTauri } from "$lib/isTauri";
-    import { readDirRecursive, getTauriFilesFromPaths } from "$lib/tauriFs";
+    import {
+        getTauriFilesFromPaths,
+        readDirRecursive,
+        sanitizeRelativePath,
+    } from "$lib/tauriFs";
     import ConnectionLog from "$lib/components/ConnectionLog.svelte";
-    import Logo from "$lib/components/Logo.svelte";
+    import Header from "$lib/components/Header.svelte";
     import DropZone from "$lib/components/DropZone.svelte";
     import SenderView from "$lib/components/SenderView.svelte";
     import ReceiverView from "$lib/components/ReceiverView.svelte";
-    import SpecModal from "$lib/components/SpecModal.svelte";
     import { i18n } from "$lib/i18n.svelte";
 
     const s = createTransferState();
     const apiBase = env.PUBLIC_API_BASE || "https://api.voiddrop.ru";
 
-    function fmt(bytes: number): string {
-        if (bytes < 1024) return `${bytes} B`;
-        if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
-        if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(2)} MB`;
-        return `${(bytes / 1073741824).toFixed(2)} GB`;
-    }
 
-    // --- Wake Lock management ---
-    let wakeLockSentinel: WakeLockSentinel | null = null;
-    async function requestWakeLock() {
-        try {
-            if ("wakeLock" in navigator) {
-                wakeLockSentinel = await navigator.wakeLock.request("screen");
-            }
-        } catch {
-            // Wake Lock not available or denied — non-critical
-        }
-    }
-    function releaseWakeLock() {
-        if (wakeLockSentinel) {
-            wakeLockSentinel.release().then(() => {
-                wakeLockSentinel = null;
-            }).catch(() => {});
-        }
-    }
 
+    let transferActive = $derived(
+        s.flowState === "HANDSHAKE" || s.flowState === "MANIFEST" || s.flowState === "STREAMING",
+    );
     $effect(() => {
-        if (
-            s.flowState === "HANDSHAKE" ||
-            s.flowState === "MANIFEST" ||
-            s.flowState === "STREAMING"
-        ) {
-            requestWakeLock();
-        } else {
-            releaseWakeLock();
-        }
+        if (transferActive) return holdScreenAwake();
     });
 
     // --- Derived state ---
@@ -77,6 +58,90 @@
     );
 
     // --- File management helpers ---
+    function beginSelectionScan(): number | null {
+        if (s.flowState !== "IDLE" || s.isScanningFiles) return null;
+        skipped = 0;
+        s.isScanningFiles = true;
+        return s.selectionEpoch;
+    }
+
+    function scanIsCurrent(epoch: number): boolean {
+        return s.flowState === "IDLE" && s.selectionEpoch === epoch;
+    }
+
+    function finishSelectionScan(epoch: number) {
+        if (s.selectionEpoch !== epoch) return;
+        s.isScanningFiles = false;
+        if (skipped && s.flowState === "IDLE") {
+            s.showToast(i18n.t('skipped', {n: skipped}));
+        }
+    }
+
+    let skipped = 0;
+    function noteSkipped() { skipped++; }
+
+    function selectionScanBudget(epoch: number) {
+        let count = s.selectedFiles.length;
+        let manifestBytes = estimateManifestSize(s.selectedFiles);
+        const encoder = new TextEncoder();
+        return (path: string) => {
+            if (!scanIsCurrent(epoch)) throw new Error("Scan cancelled");
+            manifestBytes += encoder.encode(path).length + 18;
+            if (++count > MAX_MANIFEST_FILES || manifestBytes > MAX_MANIFEST_BYTES) {
+                throw new Error(i18n.t('scanLimit'));
+            }
+        };
+    }
+
+    function appendSelectedFiles(files: FileWithMeta[]): number {
+        if (s.flowState !== "IDLE") return 0;
+        const seen = new PortableFilePaths();
+        for (const item of s.selectedFiles) seen.add(item.path);
+        const accepted: FileWithMeta[] = [];
+        let addedSize = 0;
+        let rejected = 0;
+
+        for (const item of files) {
+            let safePath: string;
+            try {
+                // Never promote the parent directory to a file if its leaf was stripped.
+                const leaf = item.path.split(/[/\\]/).pop()!;
+                if (!sanitizeRelativePath(leaf)) {
+                    rejected++;
+                    continue;
+                }
+                safePath = validateManifestPath(sanitizeRelativePath(item.path));
+            } catch {
+                rejected++;
+                continue;
+            }
+            if (!seen.add(safePath)) {
+                rejected++;
+                continue;
+            }
+            accepted.push({ file: item.file, path: safePath });
+            addedSize += item.file.size;
+        }
+
+        if (accepted.length > 0) {
+            const combined = [...s.selectedFiles, ...accepted];
+            const size = encode(buildManifest(combined, s.totalSelectionSize + addedSize)).byteLength;
+            if (size > MAX_MANIFEST_BYTES) {
+                skipped = 0;
+                throw new Error(i18n.t('listLimit'));
+            }
+            s.searchQuery = "";
+            s.selectedFiles = combined;
+            s.totalSelectionSize += addedSize;
+            s.peerRole = "sender";
+        }
+        if (rejected > 0) {
+            s.log(`Ignored ${rejected} unsafe or colliding file path(s).`);
+            skipped += rejected;
+        }
+        return accepted.length;
+    }
+
     function removeFile(index: number) {
         if (s.flowState !== "IDLE") return;
         const removedPath = s.selectedFiles[index].path;
@@ -88,8 +153,6 @@
         if (s.selectedFiles.length === 0) {
             s.resetToHome();
         }
-        if (s.currentPage * 100 >= s.selectedFiles.length && s.currentPage > 0)
-            s.currentPage--;
     }
 
     function clearAllFiles(e: Event) {
@@ -114,68 +177,100 @@
         if (s.selectedFiles.length === 0) {
             s.resetToHome();
         }
-        if (s.currentPage * 100 >= s.selectedFiles.length && s.currentPage > 0)
-            s.currentPage--;
         s.log(`Removed ${indexes.length} file(s)`);
     }
 
     // --- File input handlers ---
     function handleFileSelect(e: Event) {
-        s.currentPage = 0;
         const input = e.target as HTMLInputElement;
-        const filesList = input.files;
-        if (!filesList || filesList.length === 0) return;
-        const files = Array.from(filesList);
-        s.isScanningFiles = true;
-        setTimeout(() => {
-            let newFiles: FileWithMeta[] = [];
-            let addedSize = 0;
-            for (let i = 0; i < files.length; i++) {
-                const file = files[i];
-                if (isJunkFile(file.name)) {
-                    continue;
-                }
-                const path = file.webkitRelativePath || file.name;
-                newFiles.push({ file, path });
-                addedSize += file.size;
-            }
-            s.selectedFiles = [...s.selectedFiles, ...newFiles];
-            s.totalSelectionSize += addedSize;
-            s.isScanningFiles = false;
-            if (s.selectedFiles.length > 0) {
-                s.peerRole = "sender";
-                s.log(
-                    `Selected ${s.selectedFiles.length} file(s). Total: ${fmt(s.totalSelectionSize)}`,
-                );
-            }
+        const scanEpoch = beginSelectionScan();
+        if (scanEpoch === null) {
             input.value = "";
+            return;
+        }
+        s.currentPage = 0;
+        const filesList = input.files;
+        if (!filesList || filesList.length === 0) {
+            finishSelectionScan(scanEpoch);
+            return;
+        }
+        const files = filesList;
+        setTimeout(() => {
+            try {
+                if (!scanIsCurrent(scanEpoch)) return;
+                const consume = selectionScanBudget(scanEpoch);
+                const newFiles: FileWithMeta[] = [];
+                for (const file of files) {
+                    const path = file.webkitRelativePath || file.name;
+                    if (path.split("/").some(isJunkFile)) { noteSkipped(); continue; }
+                    consume(path);
+                    newFiles.push({ file, path });
+                }
+                appendSelectedFiles(newFiles);
+                s.log(
+                    `Selected ${s.selectedFiles.length} file(s). Total: ${formatBytes(s.totalSelectionSize)}`,
+                );
+            } catch (error) {
+                if (scanIsCurrent(scanEpoch)) {
+                    skipped = 0;
+                    s.showToast(error instanceof Error ? error.message : i18n.t('readSelection'));
+                }
+            } finally {
+                finishSelectionScan(scanEpoch);
+                input.value = "";
+            }
         }, 50);
     }
 
     async function handleDrop(e: DragEvent) {
         e.preventDefault();
+        const scanEpoch = beginSelectionScan();
+        if (scanEpoch === null) return;
         s.currentPage = 0;
-        if (!e.dataTransfer?.items) return;
-        s.isScanningFiles = true;
-        let promises: Promise<FileWithMeta[]>[] = [];
-        for (let i = 0; i < e.dataTransfer.items.length; i++) {
-            const item = e.dataTransfer.items[i];
-            if (item.kind === "file") {
-                const entry = item.webkitGetAsEntry();
-                if (entry) promises.push(traverseDropEntry(entry, ""));
+        try {
+            if (!e.dataTransfer) return;
+            const consume = selectionScanBudget(scanEpoch);
+            let handledFileItem = false;
+            const entries: FileSystemEntry[] = [];
+            const results: FileWithMeta[] = [];
+            for (const item of Array.from(e.dataTransfer.items ?? [])) {
+                if (item.kind !== "file") continue;
+                const entry = item.webkitGetAsEntry?.();
+                if (entry) {
+                    handledFileItem = true;
+                    entries.push(entry);
+                } else {
+                    const file = item.getAsFile();
+                    if (!file) continue;
+                    handledFileItem = true;
+                    if (isJunkFile(file.name)) { noteSkipped(); continue; }
+                    consume(file.name);
+                    results.push({ file, path: file.name });
+                }
             }
-        }
-        const results = await Promise.all(promises);
-        const newFiles = results.flat();
-        const newSize = newFiles.reduce((sum, f) => sum + f.file.size, 0);
-        s.selectedFiles = [...s.selectedFiles, ...newFiles];
-        s.totalSelectionSize += newSize;
-        s.isScanningFiles = false;
-        if (s.selectedFiles.length > 0) {
-            s.peerRole = "sender";
+            if (!handledFileItem) {
+                for (const file of e.dataTransfer.files) {
+                    if (isJunkFile(file.name)) { noteSkipped(); continue; }
+                    consume(file.name);
+                    results.push({ file, path: file.name });
+                }
+            }
+            for (const entry of entries) {
+                results.push(...await traverseDropEntry(entry, "", consume, noteSkipped));
+            }
+            if (!scanIsCurrent(scanEpoch)) return;
+            appendSelectedFiles(results);
             s.log(
-                `Selected ${s.selectedFiles.length} file(s). Total: ${fmt(s.totalSelectionSize)}`,
+                `Selected ${s.selectedFiles.length} file(s). Total: ${formatBytes(s.totalSelectionSize)}`,
             );
+        } catch (error) {
+            if (scanIsCurrent(scanEpoch)) {
+                skipped = 0;
+                s.log(`Could not read dropped files: ${String(error)}`);
+                s.showToast(error instanceof Error ? error.message : i18n.t('readDrop'));
+            }
+        } finally {
+            finishSelectionScan(scanEpoch);
         }
     }
 
@@ -183,44 +278,10 @@
         pasteLinkHelper(s, apiBase);
     }
 
-    // --- Buffered amount polling for sender progress bar ---
-    $effect(() => {
-        if (
-            s.flowState !== "STREAMING" ||
-            s.peerRole !== "sender" ||
-            !s.webrtc ||
-            s.useReceiverProgress
-        ) {
-            s.senderBuffered = 0;
-            return;
-        }
-        const interval = setInterval(() => {
-            if (s.useReceiverProgress) {
-                s.senderBuffered = 0;
-            } else {
-                s.senderBuffered = s.webrtc?.getBufferedAmount() ?? 0;
-            }
-        }, 200);
-        return () => clearInterval(interval);
-    });
-
-    let isDesktop = $state(false);
-    let isLight = $state(false);
-    let showSpecification = $state(false);
-
-    function toggleTheme() {
-        isLight = !isLight;
-        if (isLight) {
-            document.documentElement.classList.add('light');
-            localStorage.setItem('theme', 'light');
-        } else {
-            document.documentElement.classList.remove('light');
-            localStorage.setItem('theme', 'dark');
-        }
-    }
-
     async function selectFilesTauri() {
         if (!isTauri()) return;
+        const scanEpoch = beginSelectionScan();
+        if (scanEpoch === null) return;
         s.currentPage = 0;
         try {
             const { open } = await import('@tauri-apps/plugin-dialog');
@@ -231,75 +292,71 @@
             });
             if (!selected) return;
 
-            s.isScanningFiles = true;
             const paths = Array.isArray(selected) ? selected : [selected];
-            const filesWithMeta = await getTauriFilesFromPaths(paths);
-            
-            let addedSize = 0;
-            for (const item of filesWithMeta) {
-                addedSize += item.file.size;
-            }
-            s.selectedFiles = [...s.selectedFiles, ...filesWithMeta];
-            s.totalSelectionSize += addedSize;
-            s.isScanningFiles = false;
+            const filesWithMeta = await getTauriFilesFromPaths(paths, selectionScanBudget(scanEpoch));
+            if (!scanIsCurrent(scanEpoch)) return;
+            appendSelectedFiles(filesWithMeta);
 
             if (s.selectedFiles.length > 0) {
-                s.peerRole = 'sender';
                 s.log(
                     `Selected ${s.selectedFiles.length} file(s) via native dialog. Total: ${(s.totalSelectionSize / 1024 / 1024).toFixed(2)} MB`
                 );
             }
         } catch (err) {
-            s.isScanningFiles = false;
-            console.error('Tauri open files error:', err);
-            s.showToast('Failed to select files');
+            if (scanIsCurrent(scanEpoch)) {
+                skipped = 0;
+                console.error('Tauri open files error:', err);
+                s.showToast(err instanceof Error ? err.message : i18n.t('pickFile'));
+            }
+        } finally {
+            finishSelectionScan(scanEpoch);
         }
     }
 
     async function selectFolderTauri() {
         if (!isTauri()) return;
+        const scanEpoch = beginSelectionScan();
+        if (scanEpoch === null) return;
         s.currentPage = 0;
         try {
             const { open } = await import('@tauri-apps/plugin-dialog');
             const selected = await open({
                 multiple: false,
                 directory: true,
+                recursive: true,
                 title: 'Select Folder'
             });
             if (!selected || typeof selected !== 'string') return;
 
-            s.isScanningFiles = true;
             s.log(`Scanning native directory recursively: ${selected}`);
             
-            const filesWithMeta = await readDirRecursive(selected);
+            const filesWithMeta = await readDirRecursive(selected, selectionScanBudget(scanEpoch), noteSkipped);
+            if (!scanIsCurrent(scanEpoch)) return;
             if (filesWithMeta.length === 0) {
-                s.isScanningFiles = false;
-                s.showToast('Selected folder is empty');
+                s.showToast(i18n.t('folderEmpty'));
                 return;
             }
 
-            let addedSize = 0;
-            for (const item of filesWithMeta) {
-                addedSize += item.file.size;
-            }
-            s.selectedFiles = [...s.selectedFiles, ...filesWithMeta];
-            s.totalSelectionSize += addedSize;
-            s.isScanningFiles = false;
+            appendSelectedFiles(filesWithMeta);
 
             if (s.selectedFiles.length > 0) {
-                s.peerRole = 'sender';
                 s.log(
                     `Selected folder via native dialog (${filesWithMeta.length} files). Total: ${(s.totalSelectionSize / 1024 / 1024).toFixed(2)} MB`
                 );
             }
         } catch (err) {
-            s.isScanningFiles = false;
-            console.error('Tauri open folder error:', err);
-            s.showToast('Failed to select folder');
+            if (scanIsCurrent(scanEpoch)) {
+                skipped = 0;
+                console.error('Tauri open folder error:', err);
+                s.showToast(err instanceof Error ? err.message : i18n.t('pickFolder'));
+            }
+        } finally {
+            finishSelectionScan(scanEpoch);
         }
     }
 
     function triggerFileSelect() {
+        if (s.flowState !== "IDLE" || s.isScanningFiles) return;
         if (isTauri()) {
             selectFilesTauri();
         } else {
@@ -308,6 +365,7 @@
     }
 
     function triggerFolderSelect() {
+        if (s.flowState !== "IDLE" || s.isScanningFiles) return;
         if (isTauri()) {
             selectFolderTauri();
         } else {
@@ -315,23 +373,44 @@
         }
     }
 
+    function createSession() {
+        if (
+            s.flowState !== "IDLE" ||
+            s.isScanningFiles ||
+            !s.isWorkerReady ||
+            s.selectedFiles.length === 0
+        ) return;
+
+		if (s.selectedFiles.length > MAX_MANIFEST_FILES) {
+			s.log(`Selection contains too many files (${s.selectedFiles.length}; maximum ${MAX_MANIFEST_FILES}).`);
+			s.showToast(i18n.t('tooMany'));
+			return;
+		}
+		const manifestBytes = encode(buildManifest(s.selectedFiles, s.totalSelectionSize)).byteLength;
+		if (manifestBytes > MAX_MANIFEST_BYTES) {
+			s.log(`Manifest is too large (${manifestBytes} bytes; maximum ${MAX_MANIFEST_BYTES}).`);
+			s.showToast(i18n.t('tooLong'));
+			return;
+		}
+		const totalSize = s.selectedFiles.reduce((sum, item) => sum + item.file.size, 0);
+		if (!Number.isSafeInteger(totalSize) || totalSize < 0) {
+			s.log('Selection size exceeds the supported safe integer range.');
+			s.showToast(i18n.t('tooLarge'));
+			return;
+		}
+
+        // Freeze the exact list used by both manifest generation and sender streaming.
+        s.selectedFiles = s.selectedFiles.map((item) => ({ ...item }));
+		s.totalSelectionSize = totalSize;
+        initWebRTC(s, (rid) => setupWebRTC(s, rid, apiBase));
+    }
+
     // --- Lifecycle ---
     onMount(() => {
-        isDesktop = isTauri();
-
-        const savedTheme = localStorage.getItem('theme');
-        if (savedTheme === 'light') {
-            isLight = true;
-            document.documentElement.classList.add('light');
-        } else {
-            isLight = false;
-            document.documentElement.classList.remove('light');
-        }
-
         const preventDefault = (e: DragEvent) => e.preventDefault();
         const dropHandler = (e: DragEvent) => {
             e.preventDefault();
-            handleDrop(e);
+            void handleDrop(e);
         };
         const unloadHandler = () => {
             s.webrtc?.close();
@@ -353,36 +432,15 @@
 </script>
 
 
-    <header class="neu-header">
-        <a href="/" class="logo" onclick={(e) => { e.preventDefault(); s.resetToHome(); }}>
-            <Logo size={24} />
-            <span>VoidDrop</span>
-        </a>
-        <div class="nav-controls">
-            <button class="btn-theme-toggle" onclick={toggleTheme} title="Toggle Dark/Light Mode">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <circle cx="12" cy="12" r="5"></circle>
-                    <line x1="12" y1="1" x2="12" y2="3"></line>
-                    <line x1="12" y1="21" x2="12" y2="23"></line>
-                    <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
-                    <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
-                    <line x1="1" y1="12" x2="3" y2="12"></line>
-                    <line x1="21" y1="12" x2="23" y2="12"></line>
-                    <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
-                    <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
-                </svg>
-            </button>
-            <button class="btn-spec" onclick={() => showSpecification = true}>
-                {i18n.t('specification')}
-            </button>
-        </div>
-    </header>
+    <Header disabled={s.committingOutput} onHome={() => s.resetToHome()} />
 
-    <main class="container {s.flowState !== 'IDLE' ? 'active-mode' : ''}">
+    <main class:selected={s.flowState === "IDLE" && s.selectedFiles.length > 0} class="container {s.flowState !== 'IDLE' ? 'active-mode' : ''}">
         {#if s.flowState === "IDLE"}
             <div class="hero-block">
-                <div class="tag">{i18n.t('tag')}</div>
-                <h1>{i18n.t('title')}</h1>
+                <div class="tag">
+                    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+                    {i18n.t('tag')}</div>
+                <h1>{i18n.t('title')} <span>{i18n.t('private')}</span></h1>
                 <p class="desc">
                     {i18n.t('desc')}
                 </p>
@@ -396,6 +454,7 @@
                     {s}
                     {fileTree}
                     {explorerFiles}
+                    {triggerFileSelect}
                     {removeFile}
                     {removeMultipleFiles}
                     {clearAllFiles}
@@ -403,14 +462,14 @@
 
                 <!-- BUTTONS ROW -->
                 <div class="buttons-row">
-                    <button class="btn btn-colored" onclick={triggerFileSelect}>
+                    <button class="btn btn-colored" disabled={s.isScanningFiles} onclick={triggerFileSelect}>
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                             <line x1="12" y1="5" x2="12" y2="19"/>
                             <line x1="5" y1="12" x2="19" y2="12"/>
                         </svg>
                         {i18n.t('selectFiles')}
                     </button>
-                    <button class="btn btn-colored-blue" onclick={triggerFolderSelect}>
+                    <button class="btn btn-colored-blue" disabled={s.isScanningFiles} onclick={triggerFolderSelect}>
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
                         </svg>
@@ -418,17 +477,21 @@
                     </button>
                 </div>
 
-                {#if s.selectedFiles.length > 0}
+                {#if s.workerFailed}
+                    <div role="alert">
+                        <p>{i18n.t('failed')}</p>
+                        <button class="btn btn-colored" onclick={() => s.retryWorker?.()}>{i18n.t('retry')}</button>
+                    </div>
+                {:else if s.selectedFiles.length > 0}
                     <!-- If files are ready to send, show P2P session button -->
+                    {#if s.searchQuery}
+                        <p role="status">{i18n.t('filtered', {n: s.selectedFiles.length})}</p>
+                    {/if}
                     <div class="action-buttons">
                         <button
-                            class="btn btn-colored"
-                            style="width: 100%; margin-top: 1rem;"
-                            onclick={() =>
-                                initWebRTC(s, (rid) =>
-                                    setupWebRTC(s, rid, apiBase),
-                                )}
-                            disabled={!s.isWorkerReady}
+                            class="btn btn-colored share"
+                            onclick={createSession}
+                            disabled={!s.isWorkerReady || s.isScanningFiles || s.flowState !== "IDLE"}
                         >
                             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
                                 <circle cx="18" cy="5" r="3" />
@@ -443,7 +506,7 @@
                 {/if}
 
                 <!-- RECEIVE SECTION -->
-                <div class="receive-section">
+                <form class="receive-section" onsubmit={(event) => { event.preventDefault(); handlePasteLink(); }}>
                     <label for="receive-input">{i18n.t('receiveStream')}</label>
                     <div class="input-group">
                         <input
@@ -453,11 +516,11 @@
                             bind:value={s.pasteLinkInput}
                             placeholder={i18n.t('pastePlaceholder')}
                         />
-                        <button class="btn-open" onclick={handlePasteLink}>
+                        <button class="btn-open" type="submit">
                             {i18n.t('open')}
                         </button>
                     </div>
-                </div>
+                </form>
             {:else}
                 <!-- ACTIVE TRANSFER PANEL -->
                 {#if s.peerRole === "sender"}
@@ -488,394 +551,106 @@
         <ConnectionLog state={s} />
     </main>
 
-    <SpecModal bind:show={showSpecification} />
 
 {#if s.toastMessage}
-    <div class="toast">{s.toastMessage}</div>
+    <div role="status" class="toast">{s.toastMessage}</div>
 {/if}
 
 <style>
-    .neu-header {
-        max-width: 1100px;
-        width: 100%;
-        margin: 0 auto;
-        padding: 2.5rem 1.5rem 1rem;
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        user-select: none;
-        -webkit-user-select: none;
-        -webkit-app-region: drag;
-    }
-
-    .logo {
-        font-family: var(--font-display);
-        font-size: 1.5rem;
-        font-weight: 700;
-        text-decoration: none;
-        color: var(--text-primary);
-        display: flex;
-        align-items: center;
-        gap: 0.6rem;
-        letter-spacing: -0.02em;
-        -webkit-app-region: no-drag;
-    }
-
-    .nav-controls {
-        display: flex;
-        align-items: center;
-        gap: 1.5rem;
-        -webkit-app-region: no-drag;
-    }
-
-    .btn-theme-toggle {
-        width: 44px;
-        height: 44px;
-        border-radius: 50%;
-        border: none;
-        background-color: var(--bg-color);
-        box-shadow: var(--shadow-out);
-        cursor: pointer;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        color: var(--text-primary);
-        transition: all 0.3s ease;
-        outline: none;
-        font-weight: bold;
-        font-size: 0.8rem;
-    }
-
-    .btn-theme-toggle:hover {
-        box-shadow: var(--shadow-btn-hover);
-        color: var(--purple);
-    }
-
-    .btn-theme-toggle:active {
-        box-shadow: var(--shadow-in);
-    }
-
-    .btn-spec {
-        color: var(--text-secondary);
-        text-decoration: none;
-        font-size: 0.85rem;
-        font-weight: 600;
-        padding: 0.7rem 1.4rem;
-        border-radius: 12px;
-        background-color: var(--bg-color);
-        border: none;
-        box-shadow: var(--shadow-out);
-        cursor: pointer;
-        transition: all 0.3s ease;
-        font-family: var(--font-sans);
-        outline: none;
-    }
-
-    .btn-spec:hover {
-        box-shadow: var(--shadow-in);
-        color: var(--text-primary);
-    }
-
-    .btn-spec:active {
-        box-shadow: var(--shadow-in);
-    }
-
     .container {
         max-width: 1100px;
-        width: 100%;
         margin: 0 auto;
-        padding: 2rem 1.5rem 6rem;
-        flex-grow: 1;
+        padding: clamp(2rem, 9vh, 7rem) 1.5rem 4rem;
         display: grid;
-        grid-template-columns: 1.1fr 1fr;
-        gap: 5rem;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1.03fr);
+        gap: clamp(2rem, 6vw, 5rem);
         align-items: center;
-        min-height: calc(100vh - 180px);
-        transition: all 0.4s ease;
     }
-
     .container.active-mode {
-        grid-template-columns: 1fr;
+        display: block;
         max-width: 720px;
-        justify-content: center;
-        gap: 0;
+        padding-top: 1.5rem;
     }
-
-    .hero-block {
-        display: flex;
-        flex-direction: column;
-        gap: 2rem;
-        text-align: left;
-        user-select: none;
-        -webkit-user-select: none;
-        align-self: start;
-    }
-
+    .hero-block { padding-bottom: 2rem; }
     .tag {
-        align-self: flex-start;
-        padding: 0.5rem 1.2rem;
-        border-radius: 20px;
-        font-size: 0.75rem;
-        font-weight: 700;
-        color: var(--purple);
-        box-shadow: var(--shadow-out);
-        transition: all 0.4s ease;
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
+        display: inline-flex; align-items: center; gap: .45rem; font-size: .78rem; font-weight: 600;
+        color: var(--purple); margin-bottom: 1.45rem; letter-spacing: .025em;
     }
-
     h1 {
-        font-family: var(--font-display);
-        font-size: 3.5rem;
-        font-weight: 700;
-        line-height: 1.1;
-        letter-spacing: -0.03em;
-        color: var(--text-primary);
+        font: 700 clamp(3rem,5.8vw,4.6rem)/1.06 var(--font-display);
+        letter-spacing: -.055em; text-wrap: balance;
     }
-
+    h1 span { display: block; color: var(--purple); }
+    :global(html[lang="ru"]) h1 { font-size: clamp(2.8rem,4.9vw,4.1rem); }
     .desc {
-        font-size: 1.15rem;
-        line-height: 1.6;
-        color: var(--text-secondary);
-        font-weight: 300;
-        transition: color 0.4s ease;
+        margin-top: 1.6rem; max-width: 26rem; font-size: 1.08rem;
+        line-height: 1.65; color: var(--text-secondary); text-wrap: pretty;
     }
-
-    /* Neumorphic Panel */
     .neu-panel {
-        background-color: var(--bg-color);
-        border-radius: 36px;
-        padding: 3rem;
-        box-shadow: var(--shadow-out);
-        border: var(--panel-border);
-        display: flex;
-        flex-direction: column;
-        gap: 2.2rem;
-        transition: all 0.4s ease;
-        width: 100%;
+        min-width: 0; border-radius: 30px; padding: clamp(1.5rem, 3vw, 2.4rem);
+        background: var(--bg-color); box-shadow: var(--shadow-out); border: var(--panel-border);
+        display: flex; flex-direction: column; gap: 1.45rem;
     }
-
-    .buttons-row {
-        display: flex;
-        gap: 1.2rem;
-        width: 100%;
+    .selected { align-items: start; padding-top: 2rem; }
+    .selected .hero-block { padding-top: 3rem; }
+    .selected .neu-panel { gap: 1rem; padding: 1.4rem; }
+    .buttons-row { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1rem; }
+    .btn, .btn-open {
+        padding: .85rem .65rem; min-height: 50px; border-radius: 14px; line-height: 1.2;
+        font-size: .94rem; font-weight: 600; border: var(--panel-border); cursor: pointer;
+        color: var(--purple); background: var(--bg-color); box-shadow: var(--shadow-out);
+        display: inline-flex; align-items: center; justify-content: center; gap: .4rem;
+        transition: box-shadow .18s, transform .18s;
     }
-
-    .btn {
-        flex: 1;
-        padding: 1.1rem;
-        border-radius: 18px;
-        font-family: var(--font-display);
-        font-size: 0.95rem;
-        font-weight: 700;
-        border: none;
-        cursor: pointer;
-        background-color: var(--bg-color);
-        color: var(--text-primary);
-        box-shadow: var(--shadow-out);
-        transition: all 0.2s ease;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        gap: 0.5rem;
-        text-transform: uppercase;
-        letter-spacing: 0.02em;
-        outline: none;
+    .btn svg { flex-shrink: 0; }
+    .btn-colored-blue { color: var(--blue); }
+    .btn:hover:not(:disabled), .btn-open:hover { box-shadow: var(--shadow-btn-hover); transform: translateY(-1px); }
+    .btn:active:not(:disabled), .btn-open:active { box-shadow: var(--shadow-in); transform: translateY(1px); }
+    .btn:disabled { opacity: .6; cursor: not-allowed; }
+    .btn.share {
+        background: var(--action); color: white; width: 100%; min-height: 54px;
+        font-size: 1.05rem; border: none; box-shadow: 0 5px 14px #5728bb35;
     }
-
-    .btn:hover:not(:disabled) {
-        box-shadow: var(--shadow-btn-hover);
-        transform: translateY(-2px);
-    }
-
-    .btn:active:not(:disabled) {
-        box-shadow: var(--shadow-in);
-        transform: translateY(1px);
-    }
-
-    .btn:disabled {
-        opacity: 0.5;
-        cursor: not-allowed;
-    }
-
-    .btn-colored {
-        color: var(--purple) !important;
-    }
-
-    .btn-colored-blue {
-        color: var(--blue) !important;
-    }
-
-    .action-buttons {
-        width: 100%;
-    }
-
-    .receive-section {
-        display: flex;
-        flex-direction: column;
-        gap: 0.8rem;
-        border-top: 1px solid var(--border-highlight);
-        padding-top: 2rem;
-        transition: all 0.4s ease;
-    }
-
-    .receive-section label {
-        font-size: 0.75rem;
-        font-weight: 700;
-        color: var(--text-secondary);
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-        text-align: left;
-    }
-
-    .input-group {
-        display: flex;
-        background-color: var(--bg-color);
-        box-shadow: var(--shadow-in);
-        border-radius: 16px;
-        padding: 0.35rem;
-        transition: all 0.4s ease;
-        width: 100%;
-    }
-
+    .btn.share:hover:not(:disabled) { filter: brightness(1.07); }
+    .neu-panel > [role="status"], [role="alert"] p { margin-bottom: .7rem; color: var(--text-secondary); font-size: .9rem; }
+    .receive-section { display: grid; gap: .7rem; border-top: 1px solid var(--border-highlight); padding-top: 1.25rem; }
+    .receive-section label { font-size: .88rem; font-weight: 600; color: var(--text-secondary); }
+    .input-group { display: flex; box-shadow: var(--shadow-in); border-radius: 15px; padding: .3rem; min-width: 0; }
     .input-group input {
-        flex-grow: 1;
-        background: transparent;
-        border: none;
-        padding: 0.6rem 0.8rem;
-        color: var(--text-primary);
-        font-size: 0.9rem;
-        font-weight: 600;
-        outline: none;
-        transition: all 0.4s ease;
+        min-width: 0; flex: 1; background: transparent; border: none; padding: 0 .7rem;
+        color: var(--text-primary); font-size: .94rem; border-radius: 10px;
     }
-
-    .btn-open {
-        background-color: var(--bg-color);
-        border: none;
-        color: var(--purple);
-        padding: 0 1.6rem;
-        border-radius: 12px;
-        box-shadow: var(--shadow-out);
-        font-family: var(--font-display);
-        font-weight: 700;
-        cursor: pointer;
-        transition: all 0.2s ease;
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-        outline: none;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-    }
-
-    .btn-open:hover {
-        box-shadow: var(--shadow-in);
-    }
-
-    .btn-open:active {
-        box-shadow: var(--shadow-in);
-    }
-
-    /* Toast style */
+    .btn-open { min-height: 44px; padding: .6rem 1rem; font-size: .9rem; border-radius: 12px; }
     .toast {
-        position: fixed;
-        bottom: 2.5rem;
-        left: 50%;
-        transform: translateX(-50%);
-        background: var(--bg-color);
-        box-shadow: var(--shadow-out);
-        border: var(--panel-border);
-        color: var(--text-primary);
-        padding: 0.9rem 1.8rem;
-        border-radius: 16px;
-        font-size: 0.9rem;
-        font-weight: 600;
-        z-index: 9999;
-        animation: toastIn 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+        position: fixed; top: max(1rem, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+        background: var(--text-primary); color: var(--bg-color); width: max-content; max-width: min(94vw, 32rem);
+        padding: .85rem 1.25rem; overflow-wrap: anywhere; border-radius: 16px; font-size: .92rem;
+        font-weight: 500; z-index: 9999; pointer-events: none;
     }
-
-    @keyframes toastIn {
-        from {
-            opacity: 0;
-            transform: translateX(-50%) translateY(1.5rem);
-        }
-        to {
-            opacity: 1;
-            transform: translateX(-50%) translateY(0);
-        }
+    @media (max-width: 900px) {
+        .container { grid-template-columns: minmax(0,1fr); gap: 1.7rem; padding: 1.6rem 1rem 3rem; max-width: 590px; }
+        .hero-block { text-align: center; padding-bottom: 0; }
+        .tag { display: none; }
+        h1, :global(html[lang="ru"]) h1 { font-size: clamp(1.7rem,6.7vw,2.5rem); line-height: 1.15; }
+        h1 span { display: inline; }
+        .desc { font-size: .95rem; margin: .75rem auto 0; line-height: 1.5; text-wrap: balance; }
+        .selected .hero-block { display: none; }
+        .selected { padding-top: .5rem; }
+        .action-buttons { position: sticky; bottom: .8rem; z-index: 2; }
     }
-
-    /* Mobile Responsiveness */
-    @media (max-width: 968px) {
-        .container {
-            grid-template-columns: 1fr;
-            gap: 4rem;
-            padding: 2rem 1rem;
+    @media (max-width: 600px) {
+        .container, .container.active-mode { padding: .8rem .8rem 2rem; gap: 1.35rem; }
+        .neu-panel, .selected .neu-panel { padding: 1.05rem; gap: 1.1rem; border-radius: 22px; }
+        .buttons-row { gap: .75rem; }
+        .btn { font-size: .88rem; padding: .7rem .35rem; gap: .3rem; }
+        .input-group input { font-size: 1rem; padding: 0 .45rem; }
+        .btn-open { padding: .5rem .65rem; }
+        .selected { padding-bottom: calc(7rem + env(safe-area-inset-bottom)); }
+        .selected :global(input), .selected :global(button) { scroll-margin-bottom: 7rem; }
+        .action-buttons {
+            position: fixed; inset: auto 0 0; z-index: 10; padding: .75rem 1rem calc(.75rem + env(safe-area-inset-bottom));
+            background: var(--bg-color); border-top: 1px solid var(--border-highlight); box-shadow: 0 -6px 18px #0001;
         }
-
-        .hero-block {
-            text-align: center;
-            align-items: center;
-        }
-
-        h1 {
-            font-size: 2.4rem;
-        }
-
-        .desc {
-            font-size: 1rem;
-        }
-
-        .neu-panel {
-            padding: 2rem 1.5rem;
-            border-radius: 28px;
-        }
-
-        .buttons-row {
-            flex-direction: column;
-            gap: 1rem;
-        }
-
-        .btn {
-            width: 100%;
-        }
-    }
-
-    @media (max-width: 480px) {
-        .container {
-            padding: 1rem 0.5rem 4rem;
-            gap: 2.5rem;
-        }
-        .neu-header {
-            padding: 1.5rem 0.75rem 0.5rem;
-        }
-        .nav-controls {
-            gap: 0.75rem;
-        }
-        .btn-spec {
-            padding: 0.5rem 1rem;
-            font-size: 0.75rem;
-        }
-        .neu-panel {
-            padding: 1.25rem 0.75rem;
-            border-radius: 20px;
-            gap: 1.5rem;
-        }
-        .input-group {
-            padding: 0.25rem;
-            border-radius: 12px;
-        }
-        .input-group input {
-            padding: 0.5rem;
-            font-size: 0.85rem;
-        }
-        .btn-open {
-            padding: 0 1rem;
-            font-size: 0.8rem;
-        }
-        h1 {
-            font-size: 2rem;
-        }
+        .receive-section { padding-top: 1rem; }
     }
 </style>

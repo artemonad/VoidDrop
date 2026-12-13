@@ -1,11 +1,14 @@
-use serde::{Deserialize, Serialize};
-use std::net::{SocketAddr, UdpSocket, Ipv4Addr};
-use std::sync::{Arc, Mutex, RwLock};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, State};
-use socket2::{Socket, Domain, Type, Protocol};
 use log::error;
+use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex, RwLock,
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, State};
 
 const MULTICAST_IP: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 99);
 const MULTICAST_PORT: u16 = 52310;
@@ -34,7 +37,7 @@ pub enum DiscoveryPacket {
     #[serde(rename = "signal")]
     Signal {
         sender_uuid: String,
-        payload: String, // Stringified JSON SignalMessage
+        payload: Vec<u8>, // Binary WebRTC packet
     },
 }
 
@@ -53,6 +56,9 @@ pub struct DiscoveryState {
     pub discovered_peers: Arc<RwLock<Vec<DiscoveredPeer>>>,
     pub socket: Arc<Mutex<Option<UdpSocket>>>,
     pub running: Arc<RwLock<bool>>,
+    pub generation: Arc<AtomicU64>,
+    pub lifecycle: Mutex<()>,
+    pub threads: Mutex<Vec<JoinHandle<()>>>,
     pub my_uuid: String,
 }
 
@@ -69,13 +75,16 @@ impl DiscoveryState {
             discovered_peers: Arc::new(RwLock::new(Vec::new())),
             socket: Arc::new(Mutex::new(None)),
             running: Arc::new(RwLock::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
+            lifecycle: Mutex::new(()),
+            threads: Mutex::new(Vec::new()),
             my_uuid: generate_pseudo_uuid(), // Generate simple pseudo uuid
         }
     }
 }
 
 // Simple fallback UUID generator if uuid crate isn't preferred (since standard uuid crate might not be in Cargo.toml)
-// Wait, we can generate a random string using standard system time or rand if we don't have uuid crate, 
+// Wait, we can generate a random string using standard system time or rand if we don't have uuid crate,
 // but actually, we can just use a simple pseudo-random string using SystemTime to avoid adding uuid dependency!
 // Let's do that to avoid dependency issues.
 fn generate_pseudo_uuid() -> String {
@@ -96,6 +105,9 @@ fn get_now_secs() -> u64 {
 }
 
 fn get_default_interface_ip() -> Option<Ipv4Addr> {
+    if let Ok(configured) = std::env::var("VOIDDROP_LAN_INTERFACE") {
+        return configured.parse().ok();
+    }
     // Briefly connect a UDP socket to a public address (e.g. 8.8.8.8:80) to determine the default active gateway adapter IP.
     // This doesn't actually send any data or require internet access, it just triggers the OS routing table lookup locally.
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -111,40 +123,65 @@ fn get_default_interface_ip() -> Option<Ipv4Addr> {
 fn init_udp_socket() -> Result<UdpSocket, String> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|e| format!("Failed to create socket: {}", e))?;
-    
+
     #[cfg(not(windows))]
-    socket.set_reuse_port(true).map_err(|e| format!("Failed to set reuse_port: {}", e))?;
-    socket.set_reuse_address(true).map_err(|e| format!("Failed to set reuse_address: {}", e))?;
+    socket
+        .set_reuse_port(true)
+        .map_err(|e| format!("Failed to set reuse_port: {}", e))?;
+    socket
+        .set_reuse_address(true)
+        .map_err(|e| format!("Failed to set reuse_address: {}", e))?;
 
     let addr = SocketAddr::from(([0, 0, 0, 0], MULTICAST_PORT));
-    socket.bind(&addr.into()).map_err(|e| format!("Failed to bind socket: {}", e))?;
+    socket
+        .bind(&addr.into())
+        .map_err(|e| format!("Failed to bind socket: {}", e))?;
 
     let interface_ip = get_default_interface_ip().unwrap_or_else(|| Ipv4Addr::new(0, 0, 0, 0));
+    if !interface_ip.is_unspecified() {
+        socket.set_multicast_if_v4(&interface_ip)
+            .map_err(|e| format!("Failed to select LAN multicast interface: {e}"))?;
+    }
     let udp_socket: UdpSocket = socket.into();
-    udp_socket.join_multicast_v4(&MULTICAST_IP, &interface_ip)
+    udp_socket
+        .join_multicast_v4(&MULTICAST_IP, &interface_ip)
         .map_err(|e| format!("Failed to join multicast group: {}", e))?;
-    
-    udp_socket.set_nonblocking(true)
-        .map_err(|e| format!("Failed to set nonblocking: {}", e))?;
+
+    udp_socket
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .map_err(|e| format!("Failed to set read timeout: {}", e))?;
 
     Ok(udp_socket)
 }
 
 #[tauri::command]
-pub fn tauri_start_discovery(app: AppHandle, state: State<'_, DiscoveryState>) -> Result<String, String> {
-    let mut running = state.running.write().map_err(|_| "Failed to lock running state")?;
+pub fn tauri_start_discovery(
+    app: AppHandle,
+    state: State<'_, DiscoveryState>,
+) -> Result<String, String> {
+    let _lifecycle = state
+        .lifecycle
+        .lock()
+        .map_err(|_| "Failed to lock discovery lifecycle")?;
+    let mut running = state
+        .running
+        .write()
+        .map_err(|_| "Failed to lock running state")?;
     if *running {
         return Ok("Discovery already running".to_string());
     }
 
     let socket = init_udp_socket()?;
-    let socket_clone = socket.try_clone().map_err(|e| format!("Failed to clone socket: {}", e))?;
+    let socket_clone = socket
+        .try_clone()
+        .map_err(|e| format!("Failed to clone socket: {}", e))?;
 
     {
         let mut socket_guard = state.socket.lock().map_err(|_| "Failed to lock socket")?;
         *socket_guard = Some(socket);
     }
 
+    let current_generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
     *running = true;
 
     // Spawn Listener Thread
@@ -152,26 +189,39 @@ pub fn tauri_start_discovery(app: AppHandle, state: State<'_, DiscoveryState>) -
     let running_flag = state.running.clone();
     let app_handle = app.clone();
     let my_uuid = state.my_uuid.clone();
+    let listener_generation = state.generation.clone();
 
-    thread::spawn(move || {
+    let listener_handle = thread::spawn(move || {
         let mut buf = [0u8; 65535];
-        while *running_flag.read().unwrap() {
+        let mut last_cleanup = Instant::now();
+        while *running_flag.read().unwrap()
+            && listener_generation.load(Ordering::SeqCst) == current_generation
+        {
             match socket_clone.recv_from(&mut buf) {
                 Ok((size, src_addr)) => {
+                    if listener_generation.load(Ordering::SeqCst) != current_generation {
+                        break;
+                    }
                     let data = &buf[..size];
                     if let Ok(packet) = serde_json::from_slice::<DiscoveryPacket>(data) {
                         handle_packet(packet, src_addr, &app_handle, &discovered_peers, &my_uuid);
                     }
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // Periodic cleanup of stale peers (stale after 8 seconds)
-                    cleanup_stale_peers(&app_handle, &discovered_peers);
-                    thread::sleep(Duration::from_millis(100));
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    // Read timeout
                 }
                 Err(e) => {
                     error!("Error receiving UDP packet: {}", e);
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(500));
                 }
+            }
+
+            if last_cleanup.elapsed() >= Duration::from_secs(2) {
+                cleanup_stale_peers(&app_handle, &discovered_peers);
+                last_cleanup = Instant::now();
             }
         }
     });
@@ -181,10 +231,13 @@ pub fn tauri_start_discovery(app: AppHandle, state: State<'_, DiscoveryState>) -
     let socket_broadcast = state.socket.clone();
     let running_broadcast = state.running.clone();
     let my_uuid_broadcast = state.my_uuid.clone();
+    let broadcast_generation = state.generation.clone();
 
-    thread::spawn(move || {
+    let broadcaster_handle = thread::spawn(move || {
         let dest = SocketAddr::from((MULTICAST_IP, MULTICAST_PORT));
-        while *running_broadcast.read().unwrap() {
+        while *running_broadcast.read().unwrap()
+            && broadcast_generation.load(Ordering::SeqCst) == current_generation
+        {
             let active = active_share_broadcast.read().unwrap().clone();
             if let Some(share) = active {
                 let packet = DiscoveryPacket::Beacon {
@@ -200,9 +253,23 @@ pub fn tauri_start_discovery(app: AppHandle, state: State<'_, DiscoveryState>) -
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(2500));
+            // Check shutdown frequently so stop/start cannot leave an old broadcaster alive.
+            for _ in 0..25 {
+                if broadcast_generation.load(Ordering::SeqCst) != current_generation
+                    || !*running_broadcast.read().unwrap()
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
         }
     });
+
+    state
+        .threads
+        .lock()
+        .map_err(|_| "Failed to lock discovery threads")?
+        .extend([listener_handle, broadcaster_handle]);
 
     Ok("Discovery started successfully".to_string())
 }
@@ -217,7 +284,12 @@ fn handle_packet(
     let src_ip = src_addr.ip().to_string();
 
     match packet {
-        DiscoveryPacket::Beacon { sender_uuid, device_name, room_hash, port } => {
+        DiscoveryPacket::Beacon {
+            sender_uuid,
+            device_name,
+            room_hash,
+            port,
+        } => {
             if sender_uuid == my_uuid {
                 return; // Ignore own beacons
             }
@@ -251,7 +323,11 @@ fn handle_packet(
             // Emit the updated peer list to Svelte
             let _ = app.emit("tauri_local_peer_discovered", peers.clone());
         }
-        DiscoveryPacket::ConnectionRequest { receiver_uuid, device_name, kyber_pk } => {
+        DiscoveryPacket::ConnectionRequest {
+            receiver_uuid,
+            device_name,
+            kyber_pk,
+        } => {
             // Emitted to Svelte so the sender user can authorize the download request
             let payload = serde_json::json!({
                 "receiver_uuid": receiver_uuid,
@@ -262,7 +338,10 @@ fn handle_packet(
             });
             let _ = app.emit("tauri_connection_request_received", payload);
         }
-        DiscoveryPacket::ConnectionApproved { sender_uuid, encrypted_payload } => {
+        DiscoveryPacket::ConnectionApproved {
+            sender_uuid,
+            encrypted_payload,
+        } => {
             if sender_uuid == my_uuid {
                 return;
             }
@@ -273,7 +352,10 @@ fn handle_packet(
             });
             let _ = app.emit("tauri_connection_approved_received", payload);
         }
-        DiscoveryPacket::Signal { sender_uuid, payload } => {
+        DiscoveryPacket::Signal {
+            sender_uuid,
+            payload,
+        } => {
             if sender_uuid == my_uuid {
                 return;
             }
@@ -300,26 +382,44 @@ pub fn tauri_broadcast_room_share(
     room_hash: String,
     device_name: String,
 ) -> Result<(), String> {
-    let mut share = state.active_share.write().map_err(|_| "Failed to lock share state")?;
-    *share = Some(ActiveShare { room_hash, device_name });
+    let mut share = state
+        .active_share
+        .write()
+        .map_err(|_| "Failed to lock share state")?;
+    *share = Some(ActiveShare {
+        room_hash,
+        device_name,
+    });
     Ok(())
 }
 
 #[tauri::command]
 pub fn tauri_stop_room_share(state: State<'_, DiscoveryState>) -> Result<(), String> {
-    let mut share = state.active_share.write().map_err(|_| "Failed to lock share state")?;
+    let mut share = state
+        .active_share
+        .write()
+        .map_err(|_| "Failed to lock share state")?;
     *share = None;
     Ok(())
 }
 
 #[tauri::command]
-pub fn tauri_stop_discovery(state: State<'_, DiscoveryState>) -> Result<String, String> {
-    let mut running = state.running.write().map_err(|_| "Failed to lock running state")?;
-    if !*running {
-        return Ok("Discovery not running".to_string());
-    }
-
+pub fn tauri_stop_discovery(
+    app: AppHandle,
+    state: State<'_, DiscoveryState>,
+) -> Result<String, String> {
+    let _lifecycle = state
+        .lifecycle
+        .lock()
+        .map_err(|_| "Failed to lock discovery lifecycle")?;
+    let mut running = state
+        .running
+        .write()
+        .map_err(|_| "Failed to lock running state")?;
+    let was_running = *running;
     *running = false;
+    state.generation.fetch_add(1, Ordering::SeqCst);
+    drop(running);
 
     // Clear active share
     if let Ok(mut share) = state.active_share.write() {
@@ -331,12 +431,29 @@ pub fn tauri_stop_discovery(state: State<'_, DiscoveryState>) -> Result<String, 
         *socket_guard = None;
     }
 
+    // Wait for both native threads before allowing a subsequent start to bind a new
+    // socket. The short read timeout/interruptible broadcaster keep this bounded.
+    let handles = state
+        .threads
+        .lock()
+        .map_err(|_| "Failed to lock discovery threads")?
+        .drain(..)
+        .collect::<Vec<_>>();
+    for handle in handles {
+        let _ = handle.join();
+    }
+
     // Clear discovered peers
     if let Ok(mut peers) = state.discovered_peers.write() {
         peers.clear();
+        let _ = app.emit("tauri_local_peer_discovered", peers.clone());
     }
 
-    Ok("Discovery stopped successfully".to_string())
+    Ok(if was_running {
+        "Discovery stopped successfully".to_string()
+    } else {
+        "Discovery not running".to_string()
+    })
 }
 
 #[tauri::command]
@@ -356,7 +473,9 @@ pub fn tauri_send_connection_request(
         };
         let serialized = serde_json::to_vec(&packet).map_err(|e| e.to_string())?;
         let dest = format!("{}:{}", target_ip, target_port);
-        socket.send_to(&serialized, dest).map_err(|e| e.to_string())?;
+        socket
+            .send_to(&serialized, dest)
+            .map_err(|e| e.to_string())?;
         Ok(())
     } else {
         Err("UDP Socket not initialized. Run tauri_start_discovery first.".to_string())
@@ -378,7 +497,9 @@ pub fn tauri_approve_connection(
         };
         let serialized = serde_json::to_vec(&packet).map_err(|e| e.to_string())?;
         let dest = format!("{}:{}", target_ip, target_port);
-        socket.send_to(&serialized, dest).map_err(|e| e.to_string())?;
+        socket
+            .send_to(&serialized, dest)
+            .map_err(|e| e.to_string())?;
         Ok(())
     } else {
         Err("UDP Socket not initialized.".to_string())
@@ -390,7 +511,7 @@ pub fn tauri_send_local_signal(
     state: State<'_, DiscoveryState>,
     target_ip: String,
     target_port: u16,
-    payload: String,
+    payload: Vec<u8>,
 ) -> Result<(), String> {
     let socket_guard = state.socket.lock().map_err(|_| "Failed to lock socket")?;
     if let Some(ref socket) = *socket_guard {
@@ -400,7 +521,9 @@ pub fn tauri_send_local_signal(
         };
         let serialized = serde_json::to_vec(&packet).map_err(|e| e.to_string())?;
         let dest = format!("{}:{}", target_ip, target_port);
-        socket.send_to(&serialized, dest).map_err(|e| e.to_string())?;
+        socket
+            .send_to(&serialized, dest)
+            .map_err(|e| e.to_string())?;
         Ok(())
     } else {
         Err("UDP Socket not initialized.".to_string())
@@ -410,6 +533,11 @@ pub fn tauri_send_local_signal(
 #[tauri::command]
 pub fn tauri_get_my_uuid(state: State<'_, DiscoveryState>) -> String {
     state.my_uuid.clone()
+}
+
+#[tauri::command]
+pub fn tauri_get_local_ip() -> Option<String> {
+    get_default_interface_ip().map(|ip| ip.to_string())
 }
 
 #[cfg(test)]
@@ -440,7 +568,12 @@ mod tests {
 
         let deserialized: DiscoveryPacket = serde_json::from_str(&serialized).unwrap();
         match deserialized {
-            DiscoveryPacket::Beacon { sender_uuid, device_name, room_hash, port } => {
+            DiscoveryPacket::Beacon {
+                sender_uuid,
+                device_name,
+                room_hash,
+                port,
+            } => {
                 assert_eq!(sender_uuid, "test-uuid-1");
                 assert_eq!(device_name, "Test Phone");
                 assert_eq!(room_hash, "room-abc");
@@ -459,7 +592,11 @@ mod tests {
 
         let deserialized_req: DiscoveryPacket = serde_json::from_str(&serialized_req).unwrap();
         match deserialized_req {
-            DiscoveryPacket::ConnectionRequest { receiver_uuid, device_name, kyber_pk } => {
+            DiscoveryPacket::ConnectionRequest {
+                receiver_uuid,
+                device_name,
+                kyber_pk,
+            } => {
                 assert_eq!(receiver_uuid, "receiver-uuid");
                 assert_eq!(device_name, "Receiver Laptop");
                 assert_eq!(kyber_pk, vec![1, 2, 3, 4]);
@@ -477,4 +614,3 @@ mod tests {
         assert_eq!(state.discovered_peers.read().unwrap().len(), 0);
     }
 }
-

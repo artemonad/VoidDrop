@@ -1,25 +1,13 @@
-voiddrop.ru {
-    tls internal
-    reverse_proxy host.docker.internal:5173
-    header {
-        X-Frame-Options "DENY"
-        X-Content-Type-Options "nosniff"
-        Referrer-Policy "no-referrer"
-        Permissions-Policy "camera=(), microphone=(), geolocation=()"
-        Cross-Origin-Opener-Policy "same-origin"
-        Cross-Origin-Embedder-Policy "credentialless"
+# Local static preview. Build with PUBLIC_API_BASE=http://127.0.0.1:8080.
+http://127.0.0.1:8080 {
+    bind 127.0.0.1
+    @api path /api/* /ws/*
+    handle @api {
+        reverse_proxy 127.0.0.1:3300
+    }
+    handle {
+        root * ./frontend/build
+        try_files {path} {path}/ /index.html
+        file_server
     }
 }
-
-api.voiddrop.ru {
-    tls internal
-    
-    @sensitive {
-        path /metrics /health
-    }
-    respond @sensitive "Forbidden" 403
-    
-    reverse_proxy host.docker.internal:3300
-}
-
-

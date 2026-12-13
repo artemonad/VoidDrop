@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { i18n } from "$lib/i18n.svelte";
     /**
      * QrCode — Zero-knowledge, fully offline, client-side vector QR Code generator.
      */
@@ -35,7 +36,7 @@
     {:else}
         <div class="qr-placeholder">
             <div class="spinner"></div>
-            <span>Generating Secure QR Code...</span>
+            <span>{i18n.t('qr')}</span>
         </div>
     {/if}
 </div>
@@ -51,7 +52,7 @@
         border-radius: 28px;
         max-width: 240px;
         width: 100%;
-        margin: 1.5rem auto;
+        margin: .25rem auto;
         box-shadow: var(--shadow-out);
         transition: all 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
     }

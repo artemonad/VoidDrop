@@ -1,49 +1,11 @@
 import { describe, it, expect } from 'vitest';
 
-/**
- * Tests for the stream deframing logic used in the download page.
- * The download page receives encrypted data as a byte stream and must
- * deframe it using 4-byte little-endian length prefixes.
- * 
- * This mirrors the logic in f/[id]/+page.svelte startBodyStream().
- */
+import { EncryptedFrameReader } from './transfer/encryptedFrameReader';
 
-interface DeframedChunk {
-    data: Uint8Array;
-}
-
-/**
- * Pure-logic deframer that matches production code in startBodyStream.
- * Takes raw stream chunks, accumulates in buffer, extracts complete frames.
- */
-function deframeStream(rawChunks: Uint8Array[]): { frames: DeframedChunk[], leftover: number } {
-    let streamBuffer = new Uint8Array(0);
-    const frames: DeframedChunk[] = [];
-
-    for (const chunk of rawChunks) {
-        // Append to buffer
-        const temp = new Uint8Array(streamBuffer.length + chunk.length);
-        temp.set(streamBuffer, 0);
-        temp.set(chunk, streamBuffer.length);
-        streamBuffer = temp;
-
-        // Deframe loop (4-byte LE length prefix)
-        while (streamBuffer.length >= 4) {
-            const nextChunkLen = new DataView(
-                streamBuffer.buffer, streamBuffer.byteOffset
-            ).getUint32(0, true);
-            const totalRequired = 4 + nextChunkLen;
-
-            if (streamBuffer.length >= totalRequired) {
-                frames.push({ data: streamBuffer.slice(0, totalRequired) });
-                streamBuffer = streamBuffer.slice(totalRequired);
-            } else {
-                break;
-            }
-        }
-    }
-
-    return { frames, leftover: streamBuffer.length };
+function deframeStream(rawChunks: Uint8Array[]) {
+    const reader = new EncryptedFrameReader(0, 1024 * 1024);
+    const frames = rawChunks.flatMap((chunk) => [...reader.read(chunk)].map((data) => ({ data })));
+    return { frames, leftover: reader.pendingBytes };
 }
 
 /**
@@ -58,6 +20,11 @@ function makeFrame(payload: Uint8Array): Uint8Array {
 }
 
 describe('Stream Deframing Logic', () => {
+    it('rejects bad lengths after a split header before allocating the payload', () => {
+        const reader = new EncryptedFrameReader(17, 1024 * 1024);
+        expect([...reader.read(new Uint8Array([0, 0]))]).toEqual([]);
+        expect(() => [...reader.read(new Uint8Array([0, 1]))]).toThrow('outside the allowed range');
+    });
     it('single complete frame in one chunk', () => {
         const payload = new Uint8Array([0xDE, 0xAD, 0xBE, 0xEF]);
         const frame = makeFrame(payload);

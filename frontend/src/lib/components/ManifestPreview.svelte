@@ -1,4 +1,6 @@
 <script lang="ts">
+    import { i18n } from "$lib/i18n.svelte";
+    import { formatBytes } from "$lib/formatBytes";
     /**
      * ManifestPreview — Shows incoming files from the decrypted manifest
      * and lets the receiver confirm the download.
@@ -8,6 +10,8 @@
      */
     import type { TransferState } from "$lib/transfer";
     import { startP2PDownload } from "$lib/transfer";
+    import { StreamingZip } from "$lib/transfer/streamingZip";
+    import { MAX_RAM_DOWNLOAD } from "$lib/transfer/receiverEngine";
     import { isTauri } from "$lib/isTauri";
 
     const isDesktop = isTauri();
@@ -65,31 +69,33 @@
         s.p2pSelectedFiles = new Array(s.receiverManifest.files.length).fill(false);
     }
 
-    function fmt(bytes: number): string {
-        if (bytes < 1024) return `${bytes} B`;
-        if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
-        if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(2)} MB`;
-        return `${(bytes / 1073741824).toFixed(2)} GB`;
-    }
+
 
     let hasFileSystemAccess = $derived(
         typeof window !== "undefined"
             ? (isBundle ? ('showDirectoryPicker' in window) : ('showSaveFilePicker' in window))
             : false
     );
+    let zipFits = $derived(!isBundle || StreamingZip.fits(
+        s.receiverManifest?.files.filter((_, i) => s.p2pSelectedFiles[i]) ?? []
+    ));
+    const savePicker = typeof window !== "undefined" && 'showSaveFilePicker' in window;
+    let needsMemory = $derived(!isDesktop && !hasFileSystemAccess && !(isBundle && savePicker));
+    let tooLargeForMemory = $derived(selectedSize > MAX_RAM_DOWNLOAD);
+    let zipUnavailable = $derived(!zipFits || (!savePicker && tooLargeForMemory));
 </script>
 
 {#if s.flowState === "MANIFEST" && s.receiverManifest}
     <div class="status-box" style="text-align: left;">
-        <p class="status-title">Incoming Files</p>
+        <p class="status-title">{i18n.t('incoming')}</p>
         
         <div class="incoming-header-row">
             <p class="text-muted" style="margin: 0; font-size: 0.85rem;">
-                {selectedCount} / {totalFiles} selected — {fmt(selectedSize)} total
+                {i18n.t('summary', {n: selectedCount, total: totalFiles, size: formatBytes(selectedSize)})}
             </p>
             <div style="display: flex; gap: 0.4rem;">
-                <button class="btn-action-small" onclick={selectAll}>Select All</button>
-                <button class="btn-action-small" onclick={deselectAll}>Clear</button>
+                <button class="btn-action-small" onclick={selectAll} disabled={s.receiverStartingDownload}>{i18n.t('selectAll')}</button>
+                <button class="btn-action-small" onclick={deselectAll} disabled={s.receiverStartingDownload}>{i18n.t('clear')}</button>
             </div>
         </div>
 
@@ -106,6 +112,7 @@
                     >
                         <input
                             type="checkbox"
+                            disabled={s.receiverStartingDownload}
                             bind:checked={s.p2pSelectedFiles[actualIndex]}
                         />
                         <svg class="file-icon-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -117,7 +124,7 @@
                             title={file.path}>{file.path}</span
                         >
                     </label>
-                    <span class="file-size">{fmt(file.size)}</span>
+                    <span class="file-size">{formatBytes(file.size)}</span>
                 </div>
             {/each}
         </div>
@@ -130,27 +137,32 @@
                     onclick={() => page = Math.max(0, page - 1)}
                     disabled={page === 0}
                 >
-                    &larr; Prev
+                    &larr; {i18n.t('prev')}
                 </button>
-                <span class="pagination-info" style="font-size: 0.8rem; color: var(--color-muted);">
-                    Page {page + 1} of {totalPages}
+                <span class="pagination-info" style="font-size: 0.8rem; color: var(--text-secondary);">
+                    {i18n.t('page', {n: page+1, total: totalPages})}
                 </span>
                 <button 
                     class="btn-action-small" 
                     onclick={() => page = Math.min(totalPages - 1, page + 1)}
                     disabled={page === totalPages - 1}
                 >
-                    Next &rarr;
+                    {i18n.t('next')} &rarr;
                 </button>
             </div>
         {/if}
 
+        {#if !isDesktop && !zipFits}
+            <p>{i18n.t('zipLimit')}</p>
+        {:else if needsMemory && tooLargeForMemory}
+            <p>{i18n.t('memoryLimit')}</p>
+        {/if}
         <div class="buttons-row-responsive">
             <button
                 class="btn-p2p"
                 style="flex: 1;"
                 onclick={() => startP2PDownload(s, isDesktop ? false : !hasFileSystemAccess)}
-                disabled={!s.p2pSelectedFiles.some((v) => v)}
+                disabled={s.receiverStartingDownload || selectedCount === 0 || (needsMemory && tooLargeForMemory) || (!isDesktop && isBundle && !hasFileSystemAccess && zipUnavailable)}
             >
                 <svg
                     width="18"
@@ -166,7 +178,7 @@
                     <polyline points="7 10 12 15 17 10"></polyline>
                     <line x1="12" y1="15" x2="12" y2="3"></line>
                 </svg>
-                {isBundle ? 'Download All' : 'Download File'}
+                {i18n.t(isBundle ? (selectedCount === totalFiles ? 'downloadAll' : 'downloadSelected') : 'downloadFile')}
             </button>
 
             {#if isBundle && hasFileSystemAccess && !isDesktop}
@@ -175,7 +187,7 @@
                     class="btn-secondary-zip"
                     style="flex: 1;"
                     onclick={() => startP2PDownload(s, true)}
-                    disabled={!s.p2pSelectedFiles.some((v) => v)}
+                    disabled={s.receiverStartingDownload || selectedCount === 0 || zipUnavailable}
                 >
                     <svg
                         width="18"
@@ -191,7 +203,7 @@
                         <rect x="1" y="3" width="22" height="5"></rect>
                         <line x1="10" y1="12" x2="14" y2="12"></line>
                     </svg>
-                    Download as ZIP
+                    {i18n.t('downloadZip')}
                 </button>
             {/if}
         </div>
@@ -204,7 +216,7 @@
         box-shadow: var(--shadow-in);
         border: var(--panel-border);
         border-radius: 20px;
-        padding: 1.5rem;
+        padding: clamp(.4rem,2vw,1.5rem);
         margin-top: 1rem;
     }
     .status-title {
@@ -252,8 +264,8 @@
         justify-content: center;
         gap: 0.5rem;
         padding: 0.85rem 1.4rem;
-        background-color: var(--bg-color);
-        color: var(--purple) !important;
+        background: var(--action);
+        color: white;
         border: none;
         border-radius: 14px;
         font-family: var(--font-display);
@@ -314,6 +326,7 @@
         flex-shrink: 0;
     }
     .btn-action-small {
+        min-height: 42px;
         background-color: var(--bg-color);
         border: none;
         color: var(--text-secondary);
@@ -380,6 +393,9 @@
         }
     }
     @media (max-width: 480px) {
+        .btn-action-small { padding: .35rem .5rem; }
+        .incoming-header-row > div { flex-wrap: wrap; }
+        .file-item { padding: .6rem 0; gap: .5rem; }
         .pagination-controls-responsive {
             justify-content: center;
             gap: 0.75rem;

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const buildDir = path.join(__dirname, 'build');
+const buildDir = path.join(__dirname, process.env.VOIDDROP_TEST_BUILD === '1' ? '.svelte-kit/test-build' : 'build');
 
 function processHtmlFile(filePath) {
     console.log(`Processing CSP for ${filePath}...`);

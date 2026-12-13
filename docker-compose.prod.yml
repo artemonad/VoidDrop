@@ -8,19 +8,27 @@ services:
       - "127.0.0.1:3300:3300"
     environment:
       - PORT=3300
+      - BIND_ADDRESS=0.0.0.0
+      - TURN_PROXY_TOKEN=${TURN_PROXY_TOKEN:?Set a separate TURN proxy token}
       - TRUST_PROXY=true
-      - TURN_SERVER_URL=${TURN_SERVER_URL:-turn:your-server-ip:3478}
-      - TURN_SHARED_SECRET=${TURN_SHARED_SECRET:-your-coturn-static-auth-secret}
-      - CORS_ORIGINS=${CORS_ORIGINS:-https://voiddrop.ru,http://localhost:5173}
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-127.0.0.1/32,::1/128,172.16.0.0/12}
+      - MAX_WS_CONNECTIONS=${MAX_WS_CONNECTIONS:-2000}
+      - MAX_RATE_LIMIT_BUCKETS=${MAX_RATE_LIMIT_BUCKETS:-50000}
+      - TURN_CREDENTIAL_TTL_SECONDS=${TURN_CREDENTIAL_TTL_SECONDS:-3600}
+      - TURN_SERVER_URL=${TURN_SERVER_URL:?TURN_SERVER_URL must be set}
+      - TURN_SHARED_SECRET=${TURN_SHARED_SECRET:?TURN_SHARED_SECRET must be set}
+      - CORS_ORIGINS=${CORS_ORIGINS:-https://voiddrop.ru,tauri://localhost,http://tauri.localhost,https://tauri.localhost}
 
   caddy:
     image: caddy:alpine
     container_name: voiddrop-caddy
     network_mode: "host"
     restart: unless-stopped
+    environment:
+      TURN_PROXY_TOKEN: "${TURN_PROXY_TOKEN:?Set a separate TURN proxy token}"
     volumes:
-      - ./Caddyfile.prod:/etc/caddy/Caddyfile
-      - ./frontend/build:/var/www/voiddrop/frontend
+      - ./Caddyfile.prod:/etc/caddy/Caddyfile:ro
+      - ./frontend/build:/var/www/voiddrop/frontend:ro
       - caddy_data:/data
       - caddy_config:/config
 

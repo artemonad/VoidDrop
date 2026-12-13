@@ -1,6 +1,5 @@
 /**
- * File tree builder and filtering utilities for the upload page.
- * Extracted from +page.svelte to reduce file size.
+ * File trees and dropped-directory traversal for uploads and downloads.
  */
 
 export type FileWithMeta = {
@@ -24,54 +23,7 @@ export type TreeNode = {
  * Build a hierarchical file tree from a flat list of FileWithMeta items.
  */
 export function buildFileTree(files: FileWithMeta[]): TreeNode {
-    const root: TreeNode = {
-        name: 'root',
-        path: '',
-        isDirectory: true,
-        children: {},
-        size: 0,
-        allOriginalIndexes: [],
-    };
-
-    for (let i = 0; i < files.length; i++) {
-        const item = files[i];
-        const parts = item.path.split('/');
-        let current = root;
-        current.size += item.file.size;
-        current.allOriginalIndexes.push(i);
-
-        for (let j = 0; j < parts.length; j++) {
-            const part = parts[j];
-            if (j === parts.length - 1) {
-                // Leaf file node
-                current.children[part] = {
-                    name: part,
-                    path: item.path,
-                    isDirectory: false,
-                    children: {},
-                    size: item.file.size,
-                    originalIndex: i,
-                    allOriginalIndexes: [i],
-                };
-            } else {
-                // Intermediate directory node
-                if (!current.children[part]) {
-                    current.children[part] = {
-                        name: part,
-                        path: parts.slice(0, j + 1).join('/'),
-                        isDirectory: true,
-                        children: {},
-                        size: 0,
-                        allOriginalIndexes: [],
-                    };
-                }
-                current = current.children[part];
-                current.size += item.file.size;
-                current.allOriginalIndexes.push(i);
-            }
-        }
-    }
-    return root;
+    return buildManifestFileTree(files.map(({ path, file }) => ({ path, size: file.size })));
 }
 
 /**
@@ -83,7 +35,7 @@ export function buildManifestFileTree(files: { path: string; size: number }[]): 
         name: 'root',
         path: '',
         isDirectory: true,
-        children: {},
+        children: Object.create(null),
         size: 0,
         allOriginalIndexes: [],
     };
@@ -102,7 +54,7 @@ export function buildManifestFileTree(files: { path: string; size: number }[]): 
                     name: part,
                     path: item.path,
                     isDirectory: false,
-                    children: {},
+                    children: Object.create(null),
                     size: item.size,
                     originalIndex: i,
                     allOriginalIndexes: [i],
@@ -113,7 +65,7 @@ export function buildManifestFileTree(files: { path: string; size: number }[]): 
                         name: part,
                         path: parts.slice(0, j + 1).join('/'),
                         isDirectory: true,
-                        children: {},
+                        children: Object.create(null),
                         size: 0,
                         allOriginalIndexes: [],
                     };
@@ -127,60 +79,36 @@ export function buildManifestFileTree(files: { path: string; size: number }[]): 
     return root;
 }
 
-export type FilteredFile = FileWithMeta & { originalIndex: number };
-
-/**
- * Filter and sort files by search query and sort mode.
- */
-export function filterAndSortFiles(
-    files: FileWithMeta[],
-    searchQuery: string,
-    sortMode: string,
-): FilteredFile[] {
-    return files
-        .map((meta, originalIndex) => ({ ...meta, originalIndex }))
-        .filter((meta) => meta.path.toLowerCase().includes(searchQuery.toLowerCase()))
-        .sort((a, b) => {
-            if (sortMode === 'name_asc') return a.path.localeCompare(b.path);
-            if (sortMode === 'name_desc') return b.path.localeCompare(a.path);
-            if (sortMode === 'size_asc') return a.file.size - b.file.size;
-            if (sortMode === 'size_desc') return b.file.size - a.file.size;
-            return 0;
-        });
-}
-
 /**
  * Recursively traverse a dropped directory entry to collect all files.
  * Handles the spec limitation where readEntries() may not return all entries in one call.
  */
-export async function traverseDropEntry(entry: any, path: string): Promise<FileWithMeta[]> {
+export async function traverseDropEntry(
+    entry: FileSystemEntry,
+    path: string,
+    consume: (path: string) => void = () => {},
+    onSkip: () => void = () => {},
+): Promise<FileWithMeta[]> {
     const results: FileWithMeta[] = [];
-    if (isJunkFile(entry.name)) {
-        return [];
-    }
-
-    if (entry.isFile) {
-        const file = await new Promise<File>((resolve) => {
-            entry.file((f: File) => resolve(f));
-        });
-        results.push({ file, path: path + file.name });
-    } else if (entry.isDirectory) {
-        const reader = entry.createReader();
-        let allEntries: any[] = [];
-        let batch: any[];
-        do {
-            batch = await new Promise((resolve) => reader.readEntries(resolve));
-            allEntries = allEntries.concat(batch);
-        } while (batch.length > 0);
-
-        const subResults = await Promise.all(
-            allEntries.map((e) => traverseDropEntry(e, path + entry.name + '/')),
-        );
-        for (const sub of subResults) {
-            results.push(...sub);
+    async function visit(item: FileSystemEntry, prefix: string) {
+        if (isJunkFile(item.name)) { onSkip(); return; }
+        if (item.isFile) {
+            consume(prefix + item.name);
+            const file = await new Promise<File>((resolve, reject) => {
+                (item as FileSystemFileEntry).file(resolve, reject);
+            });
+            results.push({ file, path: prefix + file.name });
+        } else if (item.isDirectory) {
+            const reader = (item as FileSystemDirectoryEntry).createReader();
+            const childPath = prefix + item.name + '/';
+            while (true) {
+                const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject));
+                if (!batch.length) break;
+                for (const child of batch) await visit(child, childPath);
+            }
         }
     }
-
+    await visit(entry, path);
     return results;
 }
 
@@ -210,7 +138,7 @@ export function buildManifest(files: FileWithMeta[], totalSize: number) {
             const firstFile = files[0].file.name;
             const lastDot = firstFile.lastIndexOf('.');
             const baseName = lastDot > 0 ? firstFile.substring(0, lastDot) : firstFile;
-            name = `${baseName}-bundle`;
+            name = `${baseName.slice(0, 248)}-bundle`;
         }
     }
 
@@ -228,7 +156,7 @@ export function buildManifest(files: FileWithMeta[], totalSize: number) {
 
 /**
  * Estimate the CBOR-encoded size of the manifest.
- * Conservative: actual CBOR is slightly smaller due to compact integer encoding.
+ * Used as a scan budget. Session creation checks the actual encoded size.
  */
 export function estimateManifestSize(files: FileWithMeta[]): number {
     // Base overhead: type string, totalSize number, "files" array key

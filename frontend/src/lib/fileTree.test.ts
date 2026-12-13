@@ -2,9 +2,9 @@ import { describe, it, expect } from 'vitest';
 import {
     buildFileTree,
     buildManifestFileTree,
-    filterAndSortFiles,
     buildManifest,
     estimateManifestSize,
+    traverseDropEntry,
     MAX_MANIFEST_BYTES,
     type FileWithMeta,
     type TreeNode,
@@ -24,6 +24,12 @@ function mockFileWithMeta(path: string, size: number, type = ''): FileWithMeta {
 // buildFileTree — Sender file tree from FileWithMeta[]
 // ═══════════════════════════════════════════════════════
 describe('buildFileTree', () => {
+    it('keeps conventional object property names as ordinary files and folders', () => {
+        const files = [mockFileWithMeta('constructor/report.txt', 2), mockFileWithMeta('__proto__', 3)];
+        const tree = buildFileTree(files);
+        expect(tree.children['constructor'].children['report.txt'].size).toBe(2);
+        expect(tree.children['__proto__'].size).toBe(3);
+    });
     it('empty list → root with no children', () => {
         const tree = buildFileTree([]);
         expect(tree.name).toBe('root');
@@ -167,64 +173,6 @@ describe('buildManifestFileTree', () => {
 });
 
 // ═══════════════════════════════════════════════════════
-// filterAndSortFiles
-// ═══════════════════════════════════════════════════════
-describe('filterAndSortFiles', () => {
-    const files: FileWithMeta[] = [
-        mockFileWithMeta('alpha.txt', 300),
-        mockFileWithMeta('beta.png', 100),
-        mockFileWithMeta('gamma.doc', 200),
-    ];
-
-    it('no filter, sort by name asc', () => {
-        const result = filterAndSortFiles(files, '', 'name_asc');
-        expect(result.map(f => f.path)).toEqual(['alpha.txt', 'beta.png', 'gamma.doc']);
-    });
-
-    it('no filter, sort by name desc', () => {
-        const result = filterAndSortFiles(files, '', 'name_desc');
-        expect(result.map(f => f.path)).toEqual(['gamma.doc', 'beta.png', 'alpha.txt']);
-    });
-
-    it('no filter, sort by size asc', () => {
-        const result = filterAndSortFiles(files, '', 'size_asc');
-        expect(result.map(f => f.path)).toEqual(['beta.png', 'gamma.doc', 'alpha.txt']);
-    });
-
-    it('no filter, sort by size desc', () => {
-        const result = filterAndSortFiles(files, '', 'size_desc');
-        expect(result.map(f => f.path)).toEqual(['alpha.txt', 'gamma.doc', 'beta.png']);
-    });
-
-    it('filter by query (case-insensitive)', () => {
-        const result = filterAndSortFiles(files, 'ALPHA', 'name_asc');
-        expect(result.length).toBe(1);
-        expect(result[0].path).toBe('alpha.txt');
-    });
-
-    it('filter returns empty when no match', () => {
-        const result = filterAndSortFiles(files, 'nonexistent', 'name_asc');
-        expect(result.length).toBe(0);
-    });
-
-    it('preserves originalIndex', () => {
-        const result = filterAndSortFiles(files, '', 'size_desc');
-        expect(result[0].originalIndex).toBe(0); // alpha.txt was index 0
-        expect(result[2].originalIndex).toBe(1); // beta.png was index 1
-    });
-
-    it('filter with partial match', () => {
-        const result = filterAndSortFiles(files, '.png', 'name_asc');
-        expect(result.length).toBe(1);
-        expect(result[0].path).toBe('beta.png');
-    });
-
-    it('empty file list → empty result', () => {
-        expect(filterAndSortFiles([], 'query', 'name_asc')).toEqual([]);
-    });
-});
-
-// ═══════════════════════════════════════════════════════
 // buildManifest
 // ═══════════════════════════════════════════════════════
 describe('buildManifest', () => {
@@ -314,4 +262,15 @@ describe('estimateManifestSize', () => {
     it('MAX_MANIFEST_BYTES is 900KB', () => {
         expect(MAX_MANIFEST_BYTES).toBe(900_000);
     });
+});
+it('rejects a failed drag-and-drop directory scan', async () => {
+    const error = new Error('Directory could not be read');
+    const entry = {
+        name: 'folder',
+        isDirectory: true,
+        createReader: () => ({
+            readEntries: (_resolve: unknown, reject: (error: Error) => void) => reject(error),
+        }),
+    };
+    await expect(traverseDropEntry(entry as unknown as FileSystemDirectoryEntry, '')).rejects.toThrow(error.message);
 });

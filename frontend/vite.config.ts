@@ -11,8 +11,7 @@ export default defineConfig({
 	server: {
 		port: isTauriBuild ? 1420 : 5173,
 		strictPort: isTauriBuild,
-		host: isTauriBuild ? '127.0.0.1' : undefined,
-		allowedHosts: ['voiddrop.ru', '.voiddrop.ru', 'localhost', '127.0.0.1'],
+		host: '127.0.0.1',
 		fs: {
 			allow: ['..']
 		},

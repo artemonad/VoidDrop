@@ -1,4 +1,6 @@
 <script lang="ts">
+    import { i18n } from "$lib/i18n.svelte";
+    import { formatBytes } from "$lib/formatBytes";
     /**
      * FileExplorer — Unified file list/tree view with toolbar.
      *
@@ -62,14 +64,21 @@
             .filter((f) =>
                 f.path.toLowerCase().includes(searchQuery.toLowerCase()),
             )
-            .sort((a, b) => {
-                if (sortMode === "name_asc") return a.path.localeCompare(b.path);
-                if (sortMode === "name_desc") return b.path.localeCompare(a.path);
-                if (sortMode === "size_asc") return a.size - b.size;
-                if (sortMode === "size_desc") return b.size - a.size;
-                return 0;
-            }),
+            .sort(compareFiles),
     );
+
+    function compareFiles(a: { path: string; size: number }, b: { path: string; size: number }) {
+        if (sortMode === "name_asc") return a.path.localeCompare(b.path);
+        if (sortMode === "name_desc") return b.path.localeCompare(a.path);
+        if (sortMode === "size_asc") return a.size - b.size;
+        if (sortMode === "size_desc") return b.size - a.size;
+        return 0;
+    }
+
+    let displayedPage = $derived(Math.min(currentPage, Math.max(0, Math.ceil(filteredFiles.length / 100) - 1)));
+    $effect(() => {
+        if (displayedPage !== currentPage) currentPage = displayedPage;
+    });
 
     function toggleTreeFolder(path: string) {
         if (treeOpenState.has(path)) treeOpenState.delete(path);
@@ -94,17 +103,12 @@
         };
     }
 
-    function fmt(bytes: number): string {
-        if (bytes < 1024) return `${bytes} B`;
-        if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
-        if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(2)} MB`;
-        return `${(bytes / 1073741824).toFixed(2)} GB`;
-    }
+
 </script>
 
 <!-- Toolbar: view toggle, search, sort, clear -->
 <div
-    class="list-toolbar"
+    class="list-toolbar" class:receiver={mode === "receiver"}
     role="presentation"
     onclick={(e) => e.stopPropagation()}
 >
@@ -112,17 +116,17 @@
         <button
             class="btn-page {viewMode === 'list' ? 'active-toggle' : ''}"
             onclick={() => (viewMode = "list")}
-        >List</button>
+        >{i18n.t('list')}</button>
         <button
             class="btn-page {viewMode === 'tree' ? 'active-toggle' : ''}"
             onclick={() => (viewMode = "tree")}
             disabled={!!searchQuery}
-            title={searchQuery ? "Tree view is disabled during search" : ""}
-        >Tree</button>
+            title={searchQuery ? i18n.t('noTree') : ""}
+        >{i18n.t('tree')}</button>
     </div>
     <input
         type="text"
-        placeholder="Search files..."
+        placeholder={i18n.t('search')} aria-label={i18n.t('search')}
         bind:value={searchQuery}
         oninput={() => { currentPage = 0; viewMode = "list"; }}
         class="search-input"
@@ -130,18 +134,18 @@
     <select
         bind:value={sortMode}
         onchange={() => (currentPage = 0)}
-        class="sort-select"
+        class="sort-select" aria-label={i18n.t('sort')}
     >
-        <option value="name_asc">Name (A-Z)</option>
-        <option value="name_desc">Name (Z-A)</option>
-        <option value="size_desc">Size (Largest first)</option>
-        <option value="size_asc">Size (Smallest first)</option>
+        <option value="name_asc">{i18n.t('az')}</option>
+        <option value="name_desc">{i18n.t('za')}</option>
+        <option value="size_desc">{i18n.t('large')}</option>
+        <option value="size_asc">{i18n.t('small')}</option>
     </select>
     {#if mode === "sender" && onClearAll}
         <button
             class="btn-clear-all"
             onclick={onClearAll}
-            title="Remove all files"
+            title={i18n.t('removeAll')}
         >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="3 6 5 6 21 6"></polyline>
@@ -156,7 +160,7 @@
 <!-- Tree View -->
 {#if viewMode === "tree"}
     {#snippet renderTreeNode(node: TreeNode, depth: number)}
-        <div class="tree-node" style="padding-left: {depth * 1.5}rem;">
+        <div class="tree-node" style="padding-left: {depth ? .8 : 0}rem;">
             {#if node.isDirectory}
                 <div
                     class="file-item folder-item"
@@ -183,17 +187,17 @@
                         </svg>
                     {/if}
                     <span class="file-name" style="font-weight: bold;">{node.name}</span>
-                    <span class="file-size text-muted">{fmt(node.size)}</span>
+                    <span class="file-size text-muted">{formatBytes(node.size)}</span>
                     {#if mode === "sender" && onRemoveMultiple}
                         <button
                             class="btn-remove"
                             onclick={(e) => { e.stopPropagation(); onRemoveMultiple(node.allOriginalIndexes); }}
-                            title="Remove entire folder"
+                            title={i18n.t('removeFolder')} aria-label={i18n.t('removeFolder')}
                         >✕</button>
                     {/if}
                 </div>
                 {#if treeOpenState.has(node.path)}
-                    {#each Object.values(node.children) as child}
+                    {#each Object.values(node.children).sort(compareFiles) as child}
                         {@render renderTreeNode(child, depth + 1)}
                     {/each}
                 {/if}
@@ -207,12 +211,12 @@
                         <polyline points="14 2 14 8 20 8"></polyline>
                     </svg>
                     <span class="file-name" title={node.path}>{node.name}</span>
-                    <span class="file-size text-muted">{fmt(node.size)}</span>
+                    <span class="file-size text-muted">{formatBytes(node.size)}</span>
                     {#if mode === "sender" && onRemoveMultiple}
                         <button
                             class="btn-remove"
                             onclick={(e) => { e.stopPropagation(); onRemoveMultiple(node.allOriginalIndexes); }}
-                            title="Remove file"
+                            title={i18n.t('remove')} aria-label={i18n.t('remove')}
                         >✕</button>
                     {/if}
                 </div>
@@ -221,8 +225,8 @@
     {/snippet}
 
     <div class="selected-files-list">
-        <div style="min-width: max-content;">
-            {#each Object.values(fileTree.children) as rootChild}
+        <div style="min-width: 0;">
+            {#each Object.values(fileTree.children).sort(compareFiles) as rootChild}
                 {@render renderTreeNode(rootChild, 0)}
             {/each}
         </div>
@@ -230,7 +234,7 @@
 {:else}
     <!-- List View -->
     <div class="selected-files-list">
-        {#each filteredFiles.slice(currentPage * 100, (currentPage + 1) * 100) as fileMeta}
+        {#each filteredFiles.slice(displayedPage * 100, (displayedPage + 1) * 100) as fileMeta}
             <div class="file-item">
                 {#if mode === "receiver" && selectedFiles}
                     <label class="file-label" style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer; flex: 1; min-width: 0; overflow: hidden;">
@@ -250,19 +254,19 @@
                         <span class="file-name" title={fileMeta.path}>{fileMeta.path}</span>
                     </div>
                 {/if}
-                <span class="file-size text-muted">{fmt(fileMeta.size)}</span>
+                <span class="file-size text-muted">{formatBytes(fileMeta.size)}</span>
                 {#if mode === "sender" && onRemoveFile}
                     <button
                         class="btn-remove"
                         onclick={(e) => { e.stopPropagation(); onRemoveFile(fileMeta.originalIndex); }}
-                        title="Remove file"
+                        title={i18n.t('remove')} aria-label={i18n.t('remove')}
                     >✕</button>
                 {/if}
             </div>
         {/each}
         {#if filteredFiles.length === 0}
             <div class="text-center text-muted" style="padding: 2rem 0;">
-                No files match your search.
+                {i18n.t('noMatches')}
             </div>
         {/if}
         {#if filteredFiles.length > 100}
@@ -272,7 +276,7 @@
                     disabled={currentPage === 0}
                     onclick={(e) => { e.stopPropagation(); currentPage--; }}
                 >&lt;</button>
-                <span class="page-info">Page {currentPage + 1} of {Math.ceil(filteredFiles.length / 100)}</span>
+                <span class="page-info">{i18n.t('page', {n: currentPage+1, total: Math.ceil(filteredFiles.length/100)})}</span>
                 <button
                     class="btn-page"
                     disabled={(currentPage + 1) * 100 >= filteredFiles.length}
@@ -285,34 +289,26 @@
 
 <style>
     .list-toolbar {
-        display: flex;
-        gap: 0.5rem;
-        margin: 1.5rem auto 0.5rem;
-        width: 100%;
+        display: grid; margin: .9rem 0 .75rem; gap: .55rem;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
         align-items: center;
     }
-    
+    .receiver .view-toggle { grid-column: 1 / -1; }
+    .view-toggle { grid-column: 1 / 3; grid-row: 1; }
+    .view-toggle button { flex: 1; min-height: 40px; }
+    .btn-clear-all { grid-column: 3; grid-row: 1; width: 44px; height: 44px; }
+    .search-input { grid-column: 1; }
+    .sort-select { grid-column: 2 / -1; min-width: 0; }
+    .sort-select, .search-input { width: 100%; min-height: 42px; }
+    .file-item:has(input) { min-height: 44px; }
     @media (max-width: 600px) {
-        .list-toolbar {
-            flex-direction: column !important;
-            gap: 0.5rem !important;
-        }
-        .view-toggle {
-            width: 100% !important;
-            display: flex !important;
-        }
-        .view-toggle button {
-            flex: 1 !important;
-        }
-        .search-input {
-            width: 100% !important;
-        }
-        .sort-select {
-            width: 100% !important;
-        }
+        .list-toolbar { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) 44px; }
+        .list-toolbar .search-input { font-size: 1rem; padding: .45rem; }
+        .list-toolbar .sort-select { font-size: .83rem; padding: .3rem; }
     }
 
     .search-input {
+        min-width: 0;
         flex: 1;
         background: var(--bg-color);
         box-shadow: var(--shadow-in);
@@ -378,14 +374,14 @@
 
     .selected-files-list {
         margin: 0 auto 0;
-        max-height: 50vh;
+        max-height: min(36vh, 330px);
         overflow-y: auto;
         overflow-x: auto;
         background: var(--bg-color);
         box-shadow: var(--shadow-in);
         border: var(--panel-border);
         border-radius: 16px;
-        padding: 0.75rem;
+        padding: 0.3rem;
         width: 100%;
         text-align: left;
         scrollbar-width: thin;
@@ -410,14 +406,14 @@
         color: var(--purple);
         fill: rgba(139, 92, 246, 0.12);
         flex-shrink: 0;
-        margin-right: 0.5rem;
+        margin-right: 0;
     }
     
     .file-icon-svg {
         color: var(--blue);
         fill: rgba(59, 130, 246, 0.16);
         flex-shrink: 0;
-        margin-right: 0.5rem;
+        margin-right: 0;
         transition: all 0.3s ease;
     }
 
@@ -425,7 +421,7 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        padding: 0.5rem 0.75rem;
+        padding: 0.12rem 0.25rem 0.12rem 0.6rem;
         gap: 0.5rem;
         border-bottom: 1px solid var(--border-highlight);
         font-size: 0.85rem;
@@ -474,7 +470,7 @@
     .file-size {
         font-size: 0.75rem;
         color: var(--text-secondary);
-        min-width: 70px;
+        min-width: 0;
         text-align: right;
         white-space: nowrap;
         flex-shrink: 0;
@@ -495,7 +491,8 @@
         cursor: pointer;
         font-size: 0.9rem;
         padding: 0.2rem 0.4rem;
-        opacity: 0.6;
+        opacity: .95;
+        min-width: 44px; min-height: 44px; border-radius: 12px;
         transition: opacity 0.15s, transform 0.15s;
         flex-shrink: 0;
     }
