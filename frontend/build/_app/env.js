@@ -1,0 +1,1 @@
+export const env={"PUBLIC_API_BASE":"https://api.voiddrop.ru"}

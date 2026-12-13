@@ -1,0 +1,1 @@
+self.addEventListener(`install`,e=>{e.waitUntil(self.skipWaiting())}),self.addEventListener(`activate`,e=>{e.waitUntil((async()=>{try{let e=await caches.keys();await Promise.all(e.filter(e=>e===`voiddrop`||e.startsWith(`voiddrop-`)).map(e=>caches.delete(e)))}finally{await self.registration.unregister()}})())});
